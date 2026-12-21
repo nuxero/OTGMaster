@@ -47,6 +47,7 @@ data class MountedDrive(
             ?: (fileSystem as? app.fayaz.otgmaster.ntfs.NtfsFileSystem)?.readOnlyReason
             ?: (fileSystem as? app.fayaz.otgmaster.apfs.ApfsFileSystem)?.readOnlyReason
             ?: (fileSystem as? app.fayaz.otgmaster.hfs.HfsFileSystem)?.readOnlyReason
+            ?: (fileSystem as? app.fayaz.otgmaster.btrfs.BtrfsFileSystem)?.readOnlyReason
             ?: (if (mountedReadOnly) app.fayaz.otgmaster.ext4.Ext4FileSystem.MOUNTED_READ_ONLY else null)
             ?: if (hiddenVolumeProtection?.triggered == true) "it stopped taking writes until it is unmounted" else null
 

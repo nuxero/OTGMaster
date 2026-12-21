@@ -91,6 +91,22 @@ class FilesystemDetectorTest {
         assertTrue(r is DetectedFilesystem.Unsupported && r.displayName == "F2FS")
     }
 
+    /** Btrfs: "_BHRfS_M" at byte 64 of the superblock at 64 KiB, read-only (btrfs/BtrfsFileSystem). */
+    @Test fun btrfsIsSupported() {
+        val data = buf(FilesystemDetector.HEAD_BYTES).withAscii(0x10040, "_BHRfS_M")
+        val r = FilesystemDetector.detectFromBytes(data)
+        assertTrue(r is DetectedFilesystem.Supported && r.displayName == "Btrfs")
+        // A head cut short of the superblock cannot show it.
+        assertTrue(FilesystemDetector.detectFromBytes(data.copyOf(0x10040)) is DetectedFilesystem.Unknown)
+    }
+
+    /** A volume formatted over an old Btrfs one can keep its superblock; the newer signature wins. */
+    @Test fun aStaleBtrfsSuperblockLosesToTheFilesystemOverIt() {
+        val data = buf(FilesystemDetector.HEAD_BYTES).withAscii(0x10040, "_BHRfS_M").withAscii(3, "EXFAT   ")
+        val r = FilesystemDetector.detectFromBytes(data)
+        assertTrue(r is DetectedFilesystem.Supported && r.displayName == "exFAT")
+    }
+
     @Test fun allZeroesIsUnknown() {
         assertTrue(FilesystemDetector.detectFromBytes(ByteArray(2048)) is DetectedFilesystem.Unknown)
     }

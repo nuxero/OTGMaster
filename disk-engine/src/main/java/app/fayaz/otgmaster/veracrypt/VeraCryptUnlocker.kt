@@ -96,11 +96,12 @@ class VeraCryptUnlocker {
         device: RawBlockDevice,
     ): VolumeCandidate {
         val containerType = try {
-            // Four sectors, not one: the LUKS magic and the FAT/NTFS OEM names sit
-            // in the first, but the ext2/3/4 and F2FS superblocks start at byte 1024.
+            // More than one sector: the LUKS magic and the FAT/NTFS OEM names sit in
+            // the first, but the ext2/3/4 and F2FS superblocks start at byte 1024 and
+            // Btrfs's at 64 KiB, after 64 KiB of zeros that would read as VeraCrypt.
             val available = device.blockCount - startBlock
-            val sectors = if (available <= 0) 1 else minOf(4L, available).toInt()
-            val sector = device.readBlocks(startBlock, sectors)
+            val sector = if (available <= 0) device.readBlocks(startBlock, 1)
+                else FilesystemDetector.readHead(device, startBlock)
             // BitLocker first: a BitLocker To Go volume begins with a genuine FAT32
             // boot sector (its discovery volume), which the filesystem check below
             // would take for an unencrypted partition.

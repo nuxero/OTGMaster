@@ -41,8 +41,11 @@ object DiskImageLayout {
 
     data class Layout(val scheme: Scheme, val slices: List<Slice>)
 
-    /** Bytes [read] looks at first: enough for a GPT behind 4096-byte sectors. */
-    const val HEAD_BYTES = 8192
+    /**
+     * Bytes [read] looks at first: enough for a GPT behind 4096-byte sectors, and for every
+     * filesystem signature at byte 0 (Btrfs's superblock is at 64 KiB).
+     */
+    const val HEAD_BYTES = FilesystemDetector.HEAD_BYTES
 
     private const val BITLOCKER_OEM = "-FVE-FS-"
     private val LUKS_MAGIC = byteArrayOf(0x4C, 0x55, 0x4B, 0x53, 0xBA.toByte(), 0xBE.toByte())
@@ -200,7 +203,7 @@ object DiskImageLayout {
     /** What is inside a slice whose range is valid. */
     private fun classify(disk: RawBlockDevice, s: Slice): Slice {
         val part = if (s.firstBlock == 0L && s.blockCount == disk.blockCount) disk else SlicedBlockDevice(disk, s.firstBlock, s.blockCount)
-        val head = runCatching { part.readBlocks(0, minOf(4L, part.blockCount).toInt()) }.getOrElse {
+        val head = runCatching { FilesystemDetector.readHead(part, 0) }.getOrElse {
             return s.copy(problem = "Its first sectors could not be read: ${it.message}")
         }
         if (head.size >= 11 && ascii(head, 3, 8) == BITLOCKER_OEM)

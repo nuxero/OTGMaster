@@ -1,2 +1,3 @@
+• New: Linux Btrfs drives open, read-only, including ones compressed with zlib, LZO or zstd
 • Fixed: some fast USB SSDs, such as the Kingston XS1000, did not open on devices where Android uses them over UAS
 • Fixed: "Report issue" logs name the USB command that failed

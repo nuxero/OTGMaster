@@ -10,6 +10,7 @@ Android app to open encrypted USB mass-storage devices for read/write without ro
   - File systems: FAT32, exFAT, NTFS, ext4
   - VeraCrypt hidden volumes, with hidden volume protection (0.5.1 onwards)
 - Read Mac APFS drives, plain or encrypted, and HFS+ (Mac OS Extended) drives
+- Read Linux Btrfs drives, compressed or not (single-drive Btrfs)
 - Format a partition as FAT32, exFAT, ext4 (0.5.0 onwards) or NTFS (0.5.0 onwards)
 - Encrypt a partition as VeraCrypt or LUKS2 (0.5.0 onwards), with FAT32, exFAT, ext4 (0.5.0 onwards) or NTFS (0.5.0 onwards) inside
 - Make incremental backups using restic (0.5.0 onwards)
@@ -47,7 +48,7 @@ The app cannot perform a kernel mount on non-rooted Android. Instead it:
    - **LUKS2**: PBKDF2, Argon2i or Argon2id keyslots; aes-xts-plain64 with 512-bit keys and 512- to 4096-byte sectors. A volume with another cipher or key size, dm-integrity, or an unfinished reencryption is refused with a message that says why
    - **BitLocker**: password, recovery key, or a .BEK key file (*from 0.5.4*); XTS-AES and AES-CBC, with or without the Elephant diffuser
    - **APFS (Encrypted)**: the password goes to the filesystem reader, which unwraps the volume key itself
-5. Feeds the decrypted block device into a userspace filesystem reader (FAT32 via libaums, exFAT via a vendored native `libexfat`, ext4 via a pure-Kotlin driver, NTFS via a vendored `libntfs-3g`, APFS, read-only, via a vendored `libfsapfs`, and HFS+, read-only, via a vendored `libfshfs`).
+5. Feeds the decrypted block device into a userspace filesystem reader (FAT32 via libaums, exFAT via a vendored native `libexfat`, ext4 via a pure-Kotlin driver, NTFS via a vendored `libntfs-3g`, APFS, read-only, via a vendored `libfsapfs`, HFS+, read-only, via a vendored `libfshfs`, and Btrfs, read-only, via a pure-Kotlin reader).
 6. Shows files in the app and through a `DocumentsProvider`, so other apps (Files, Gallery, etc.) can browse the unlocked volume.
 7. Formats and encrypts from a mounted drive's actions (on the card when they fit, else under **More actions**), after the user types ERASE:
    - **Format** writes an empty filesystem of the same size, with the label you give: FAT32, exFAT, ext4 or NTFS (ext4 and NTFS *from 0.5.0*), the current one by default. A volume inside an encrypted container stays in it, with the same password. Inside BitLocker (*from 0.5.4*) it is FAT32, exFAT or NTFS, laid out around BitLocker's own data, which it marks as bad clusters
