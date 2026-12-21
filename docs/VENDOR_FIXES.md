@@ -404,6 +404,24 @@ Vendored fork of [magnusja/libaums](https://github.com/magnusja/libaums).
 | `FAT`, `Fat32FileSystem` | V30: free space when FSInfo holds no usable free cluster count (0xFFFFFFFF, "unknown", or a count past the volume): counted from FAT[0] once, kept in step by `alloc` and `free`, never written back. Upstream showed -1 cluster (0 B free) or terabytes. `Fat32FreeSpaceTest`, all three fail on the old code | see below |
 | `ScsiInquiryResponse`, `ScsiBlockDevice` | V31: the removable-medium bit is read correctly (upstream compared the signed byte with 0x80, so every unit read as fixed), and a removable unit that says its last block is 0xFFFFFFFF to both READ CAPACITY commands is taken as an empty card slot (`MediaNotInserted`). `LargeDiskScsiTest`, the empty-slot case fails on the old code | see below |
 | `ScsiBlockDevice`, new `TransportGaveUp`, the SCSI commands | V32: a command that gets no answer over the bulk pipes throws `TransportGaveUp` (an `IOException`, same message), init can be given a lower per-command attempt budget (`initTransferAttempts`, init only), and INQUIRY, TEST UNIT READY, READ CAPACITY(10) and REQUEST SENSE have a `toString`. The opener uses the first two for one USB port reset when a single-unit drive does not answer (#304). `PortResetOnOpenTest` | see below |
+| `AndroidUsbCommunication`, new `AlternateSettings` | V33: SET_INTERFACE to the Bulk-Only alternate setting after every claim (open and port reset), for an interface that has more than one setting. `claimInterface` never changed the setting, so a drive Android's uas driver had switched to UAS stayed there (#304). `AlternateSettingsTest` | see below |
+
+## V33: a drive left in UAS mode got Bulk-Only commands
+
+Issue #304, the test build with V32 (Retroid Pocket 6, Kingston XS1000): INQUIRY failed
+twice, the port reset succeeded (release, `USBDEVFS_RESET` and claim all ok), and INQUIRY
+then failed six more times. On Linux a port reset was enough. The difference that fits is
+the alternate setting. The XS1000 has Bulk-Only on setting 0 and UAS on setting 1 of
+interface 0. If Android's uas driver had the drive first, it selected setting 1, and
+`claimInterface` does not change it, so libaums' CBWs went to the UAS command pipe and
+no CSW came back. A port reset restores the setting the kernel has as current, so it
+cannot help. On Linux, unbinding uas selected setting 0 first.
+
+`AndroidUsbCommunication` now calls `UsbDeviceConnection.setInterface` with the Bulk-Only
+`UsbInterface` after each claim. Only when the interface has more than one setting: some
+single-setting devices stall SET_INTERFACE (Linux has a fallback for exactly that), and
+they have nothing to select. A failure is logged and the open goes on as before. Each call
+writes one line to the app's log, so a report shows whether it ran.
 
 ## V32: a drive that answers only after a USB reset did not open
 

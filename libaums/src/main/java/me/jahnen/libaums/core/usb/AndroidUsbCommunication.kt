@@ -36,6 +36,30 @@ internal abstract class AndroidUsbCommunication(
         if (!claim) {
             throw IOException("could not claim interface!")
         }
+        selectBulkOnlySetting("open")
+    }
+
+    /**
+     * LOCAL PATCH (docs/VENDOR_FIXES.md V33): selects [usbInterface]'s own alternate setting
+     * (the Bulk-Only one) with SET_INTERFACE.
+     *
+     * claimInterface does not change the alternate setting. A drive that offers UAS on
+     * another setting of the same interface, and that Android's uas driver had already
+     * switched to it, stays in UAS mode: the CBWs go to its UAS command pipe and no CSW
+     * ever comes back (issue #304, Kingston XS1000 on a Retroid Pocket 6). A port reset
+     * does not help there, because the kernel restores the setting it thinks is current.
+     *
+     * Only for an interface with more than one alternate setting: some devices with a
+     * single setting stall SET_INTERFACE, and for them there is nothing to select. A
+     * failure is logged and not thrown, so the open goes on as it did before this patch.
+     */
+    private fun selectBulkOnlySetting(stage: String) {
+        val ids = IntArray(usbDevice.interfaceCount) { usbDevice.getInterface(it).id }
+        if (!AlternateSettings.hasOthers(ids, usbInterface.id)) return
+        val ok = deviceConnection!!.setInterface(usbInterface)
+        UsbDiagnostics.report("libaums: $stage: SET_INTERFACE interface ${usbInterface.id} " +
+            "alternate setting ${usbInterface.alternateSetting} (Bulk-Only) " +
+            (if (ok) "ok" else "failed, errno ${ErrNo.errno} ${ErrNo.errstr}"))
     }
 
     private fun initNativeLibrary() {
@@ -80,6 +104,7 @@ internal abstract class AndroidUsbCommunication(
         if (!claimed) {
             throw IOException("Could not claim interface, errno: ${ErrNo.errno} ${ErrNo.errstr}")
         }
+        selectBulkOnlySetting("port reset")
     }
 
     override fun clearFeatureHalt(endpoint: UsbEndpoint) {
