@@ -108,6 +108,26 @@ class ContainerClassificationTest {
         assertEquals(ContainerType.VERACRYPT, typeAt(randomAt))
     }
 
+    /**
+     * Btrfs keeps its first 64 KiB empty and its superblock after them. A four-sector probe saw
+     * only zeros, so a Btrfs partition was offered for unlocking as VeraCrypt and never mounted.
+     */
+    @Test
+    fun aBtrfsPartitionIsNotClassifiedAsVeraCrypt() {
+        val disk = ByteArray(4096 * 512)
+        val start = 2048
+        val o = 446
+        disk[o + 4] = 0x83.toByte()
+        for (b in 0..3) disk[o + 8 + b] = ((start shr (8 * b)) and 0xFF).toByte()
+        for (b in 0..3) disk[o + 12 + b] = ((2048 shr (8 * b)) and 0xFF).toByte()
+        disk[510] = 0x55.toByte(); disk[511] = 0xAA.toByte()
+        "_BHRfS_M".toByteArray(Charsets.US_ASCII).copyInto(disk, start * 512 + 0x10040)
+        val device = MemoryDevice(disk)
+        val c = VeraCryptUnlocker().probeCandidates(device).single()
+        assertEquals(ContainerType.UNENCRYPTED, c.containerType)
+        assertEquals("Btrfs", app.fayaz.otgmaster.fs.PlainPartitions.detect(device, listOf(c)).single().filesystemName)
+    }
+
     @Test
     fun allFourPartitionsAreStillEnumerated() {
         assertEquals(4, VeraCryptUnlocker().probeCandidates(buildDevice()).size)

@@ -1,0 +1,1 @@
+• New: Linux Btrfs drives open, read-only, including ones compressed with zlib, LZO or zstd

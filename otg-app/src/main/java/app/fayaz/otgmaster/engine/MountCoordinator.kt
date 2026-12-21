@@ -404,8 +404,7 @@ object MountCoordinator {
         if (candidate.containerType == ContainerType.UNENCRYPTED) {
             val available = device.blockCount - candidate.startBlock
             val plain = if (available <= 0) DetectedFilesystem.Unknown else
-                FilesystemDetector.detectFromBytes(
-                    device.readBlocks(candidate.startBlock, minOf(4L, available).toInt()))
+                FilesystemDetector.detectFromBytes(FilesystemDetector.readHead(device, candidate.startBlock))
             log(appContext.getString(R.string.log_volume_not_encrypted, candidate.label, plain.displayName))
             return UnlockOutcome.NotMounted
         }
@@ -625,6 +624,7 @@ object MountCoordinator {
                 is app.fayaz.otgmaster.ntfs.NtfsFileSystem -> fs.unmount()
                 is app.fayaz.otgmaster.apfs.ApfsFileSystem -> fs.unmount()
                 is app.fayaz.otgmaster.hfs.HfsFileSystem -> fs.unmount()
+                is app.fayaz.otgmaster.btrfs.BtrfsFileSystem -> fs.unmount()
                 // Leaves the clean flag set; a stream of writes keeps it clear (#36).
                 is app.fayaz.otgmaster.ext4.Ext4FileSystem -> fs.unmount()
             }
@@ -657,6 +657,7 @@ object MountCoordinator {
                 is app.fayaz.otgmaster.ntfs.NtfsFileSystem -> fs.unmount()
                 is app.fayaz.otgmaster.apfs.ApfsFileSystem -> fs.unmount()
                 is app.fayaz.otgmaster.hfs.HfsFileSystem -> fs.unmount()
+                is app.fayaz.otgmaster.btrfs.BtrfsFileSystem -> fs.unmount()
             }
         }
     }
@@ -2235,8 +2236,7 @@ object MountCoordinator {
                 all, plain.map { it.startBlock }.toSet(), opened.blockDevice.blockSize, ::formatSizeForLog,
             ) { c ->
                 runCatching {
-                    FilesystemDetector.detectFromBytes(
-                        opened.blockDevice.readBlocks(c.startBlock, minOf(4L, opened.blockDevice.blockCount - c.startBlock).toInt()))
+                    FilesystemDetector.detectFromBytes(FilesystemDetector.readHead(opened.blockDevice, c.startBlock))
                 }.getOrDefault(DetectedFilesystem.Unknown)
             }.forEach { skipped += "$displayName · $it" }
             app.fayaz.otgmaster.UsbDeviceCandidate(opened.deviceKey, displayName, opened.blockDevice, unlockable, plain, all.size - unlockable.size)
@@ -2689,6 +2689,12 @@ object MountCoordinator {
         filesystemName.contains("exFAT", ignoreCase = true) ->
             app.fayaz.otgmaster.block.CachedBlockDevice.DEFAULT_READAHEAD_BYTES
         filesystemName.startsWith("ext", ignoreCase = true) ->
+            app.fayaz.otgmaster.block.CachedBlockDevice.DEFAULT_READAHEAD_BYTES
+        // Not measured yet. Btrfs reads 16 KiB tree nodes, which with 4 KiB lines are a line
+        // or more and skip the cache; 64 KiB lines also fetch the nodes beside one, which
+        // Btrfs allocates together in its metadata chunks. Container Master already reads
+        // every image with 64 KiB lines.
+        filesystemName.equals("Btrfs", ignoreCase = true) ->
             app.fayaz.otgmaster.block.CachedBlockDevice.DEFAULT_READAHEAD_BYTES
         else ->
             app.fayaz.otgmaster.block.CachedBlockDevice.FAT_READAHEAD_BYTES

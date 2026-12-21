@@ -55,7 +55,8 @@ supported; SHA-256, Whirlpool and Streebog are listed so the picker can reject t
 name rather than mis-deriving a key. `kdfNativeId` on `VeraCryptHash` is the switch.
 
 **Filesystems**: FAT32 (via the vendored libaums), exFAT (via vendored libexfat), ext4
-(written here) and, from 0.4.1, NTFS (via vendored libntfs-3g). FAT16 exists as a test
+(written here) and, from 0.4.1, NTFS (via vendored libntfs-3g). APFS, HFS+ and
+Btrfs (§1.3) are read-only. FAT16 exists as a test
 case *specifically to prove it is refused*; the `ext4` and `ntfs` cases, which used to,
 now mount.
 
@@ -103,6 +104,62 @@ generate them from the same formula. Regenerate with:
 ```sh
 scripts/make_veracrypt_keyfile_fixtures.sh   # veracrypt on PATH; no root
 ```
+
+### 1.3 Btrfs images for the host tests (no root)
+
+Btrfs is read-only, in Kotlin (`disk-engine/.../btrfs/`), and has three host tests:
+
+- `BtrfsImageTest` builds its own images with `mkfs.btrfs --rootdir` from a folder it fills
+  (sizes around sector edges, a sparse file, 3,000 files in one folder, non-ASCII names, a
+  symbolic link, a hard link, a FIFO) and compares every listing, size, mtime and SHA-256
+  with that folder: four metadata checksums, 4 KiB to 64 KiB nodes, DUP, RAID0 on one drive,
+  zlib/LZO/zstd, subvolumes and a default subvolume, a damaged superblock and tree node, and
+  a two-drive filesystem it must refuse. Each case skips when the installed mkfs.btrfs lacks
+  the option: `--compress` needs btrfs-progs 6.13, and CI's Ubuntu has 6.6.
+- `BtrfsCompressedFixtureTest` reads `disk-engine/src/test/resources/btrfs/{zlib,lzo,zstd}.img.gz`,
+  so CI always reads compressed extents. Regenerate them, and update the hashes in the test
+  if the content lines in the script change:
+
+  ```sh
+  scripts/make_btrfs_fixtures.sh    # mkfs.btrfs >= 6.13 on PATH; no root
+  ```
+
+- `BtrfsKernelImageTest` (opt-in) reads an image Linux wrote, not mkfs: set `BTRFS_IMAGE` to
+  it and `BTRFS_SHA256` to the `sha256sum` lines Linux took of every regular file
+  (`./path`). mkfs.btrfs lays files out in one pass, so it never makes extents referenced
+  from an offset (a file overwritten in place), preallocated ranges, or snapshots; the kernel
+  does. The first one was made in a QEMU VM (Alpine's `linux-virt` 6.12, no KVM needed) with
+  an empty `mkfs.btrfs` 512 MiB image as its disk, mounted `-o compress=zstd`, then:
+
+  ```sh
+  for c in zlib lzo zstd; do
+    mkdir $c; btrfs property set $c compression $c
+    seq 1 40000 | sed "s/$/ kernel-compressed line for $c/" > $c/text.txt
+    head -c 700000 /dev/urandom > $c/random.bin
+    printf 'small inline %s\n' $c > $c/inline.txt
+  done
+  seq 1 200000 > zstd/overwritten.txt; sync
+  dd if=/dev/urandom of=zstd/overwritten.txt bs=1000 seek=300 count=5 conv=notrunc
+  mkdir plain; btrfs property set plain compression none
+  head -c 3000000 /dev/urandom > plain/big.bin; sync
+  dd if=/dev/zero of=plain/big.bin bs=4096 seek=100 count=3 conv=notrunc
+  fallocate -l 5000000 plain/prealloc.bin
+  printf 'written into a preallocated range' | dd of=plain/prealloc.bin bs=1 seek=2000000 conv=notrunc
+  truncate -s 50000000 plain/sparse.bin
+  printf 'middle' | dd of=plain/sparse.bin bs=1 seek=25000000 conv=notrunc
+  mkdir many; for i in $(seq 0 3999); do echo $i > many/file_$i.txt; done
+  btrfs subvolume create home; echo "in home" > home/notes.txt
+  btrfs subvolume create home/nested; echo "in nested" > home/nested/deep.txt
+  btrfs subvolume snapshot home snap; echo "after snapshot" > home/later.txt
+  btrfs subvolume create gone; echo bye > gone/x; btrfs subvolume delete gone
+  ln -s zstd/text.txt link; mkfifo fifo; sync
+  find . -type f | sort | while read f; do sha256sum "$f"; done > manifest   # BTRFS_SHA256
+  ```
+
+  `snap/nested` is the empty folder Linux shows for a subvolume a snapshot did not take. A
+  second image, written the same way and then cut off by `echo b > /proc/sysrq-trigger`
+  after an `fsync` of a new file, left a tree log Linux had not replayed: the reader mounts
+  it, shows the last commit without the logged file, and writes nothing.
 
 ## 2. The per-case contract (E2E images)
 
