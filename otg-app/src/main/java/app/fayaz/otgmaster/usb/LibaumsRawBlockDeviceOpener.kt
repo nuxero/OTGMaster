@@ -9,6 +9,7 @@ import android.hardware.usb.UsbManager
 import android.util.Log
 import app.fayaz.otgmaster.block.RawBlockDevice
 import me.jahnen.libaums.core.driver.BlockDeviceDriverFactory
+import me.jahnen.libaums.core.driver.scsi.ScsiBlockDevice
 import me.jahnen.libaums.core.usb.UsbCommunicationFactory
 import java.io.IOException
 
@@ -96,7 +97,23 @@ class LibaumsRawBlockDeviceOpener(private val context: Context) {
                 open = { lun ->
                     val driver = BlockDeviceDriverFactory.createBlockDevice(communication, lun.toByte())
                     Log.i(TAG, "Initializing LUN $lun")
-                    driver.init()
+                    val scsi = driver as? ScsiBlockDevice
+                    if (lunCount == 0 && scsi != null) {
+                        // One unit only: a multi-slot card reader's empty slot can fail INQUIRY
+                        // the same way (#166, #255), and a port reset per slot would only add
+                        // time there. See openWithPortReset.
+                        openWithPortReset(
+                            quickInit = {
+                                scsi.initTransferAttempts = QUICK_INIT_ATTEMPTS
+                                try { scsi.init() } finally { scsi.initTransferAttempts = null }
+                            },
+                            resetPort = { communication.resetDevice() },
+                            fullInit = { scsi.init() },
+                            log = { app.fayaz.otgmaster.OtgMasterState.log(it) },
+                        )
+                    } else {
+                        driver.init()
+                    }
                     Log.i(TAG, "Initialized LUN $lun: blockSize=${driver.blockSize}, blocks=${driver.blocks}")
                     // In the app's own log, so a feedback report carries it. The USB
                     // failures in #29, #71 and #88 could not be compared against each
@@ -210,5 +227,12 @@ class LibaumsRawBlockDeviceOpener(private val context: Context) {
         val libaumsLines = java.util.concurrent.atomic.AtomicInteger(0)
         const val INTERFACE_SUBCLASS_SCSI = 6
         const val INTERFACE_PROTOCOL_BULK_ONLY = 80
+        /**
+         * Attempts per command on the first open, before the port reset. Two keeps the one
+         * Reset Recovery that issue #284's drive (HONOR YLE-W09) needed ("recovered after 1
+         * failed attempt") and costs about 10 s on a drive that does not answer, where the
+         * full six cost about 27 s in #304.
+         */
+        const val QUICK_INIT_ATTEMPTS = 2
     }
 }

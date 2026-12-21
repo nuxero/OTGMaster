@@ -403,6 +403,40 @@ Vendored fork of [magnusja/libaums](https://github.com/magnusja/libaums).
 | `FAT` | V29: `getChain` stops at a cluster the chain has already named, so a looping chain ends instead of growing until the process runs out of memory. `Fat32CorruptChainTest` | see below |
 | `FAT`, `Fat32FileSystem` | V30: free space when FSInfo holds no usable free cluster count (0xFFFFFFFF, "unknown", or a count past the volume): counted from FAT[0] once, kept in step by `alloc` and `free`, never written back. Upstream showed -1 cluster (0 B free) or terabytes. `Fat32FreeSpaceTest`, all three fail on the old code | see below |
 | `ScsiInquiryResponse`, `ScsiBlockDevice` | V31: the removable-medium bit is read correctly (upstream compared the signed byte with 0x80, so every unit read as fixed), and a removable unit that says its last block is 0xFFFFFFFF to both READ CAPACITY commands is taken as an empty card slot (`MediaNotInserted`). `LargeDiskScsiTest`, the empty-slot case fails on the old code | see below |
+| `ScsiBlockDevice`, new `TransportGaveUp`, the SCSI commands | V32: a command that gets no answer over the bulk pipes throws `TransportGaveUp` (an `IOException`, same message), init can be given a lower per-command attempt budget (`initTransferAttempts`, init only), and INQUIRY, TEST UNIT READY, READ CAPACITY(10) and REQUEST SENSE have a `toString`. The opener uses the first two for one USB port reset when a single-unit drive does not answer (#304). `PortResetOnOpenTest` | see below |
+
+## V32: a drive that answers only after a USB reset did not open
+
+Issue #304 (Retroid Pocket 6, Android 13, Kingston XS1000 1 TB SSD, 0951:1780): the open
+failed with six "Could not read from device, result == -1" and six Reset Recoveries that
+all succeeded, about 27 s in all. The drive offers Bulk-Only (alternate setting 0) and UAS
+(alternate setting 1) on interface 0. On Linux it worked over both after a fresh plug-in,
+but handed from the `uas` driver to `usb-storage` without a replug it answered no INQUIRY
+for 22 s, until `usb-storage` reset its port; INQUIRY then answered 15 ms later. A
+Bulk-Only Mass Storage Reset does not clear that state, and a USB port reset does.
+
+`LibaumsRawBlockDevice.resetPort()` already did a port reset, but only for reads after the
+drive was open, so a drive that never got through init never had one. Now, for a drive
+with one logical unit, the opener (`openWithPortReset` in `PortResetOnOpen.kt`) first runs
+init with 2 attempts per command instead of 6, then on `TransportGaveUp` resets the port
+(`USBDEVFS_RESET`) and runs init once more with the full 6. A drive like #304's opens after
+about 10 s instead of failing after 27 s.
+
+- Two attempts, not one, because #284's drive recovered after one Reset Recovery.
+- Only `TransportGaveUp` leads to the reset. A SCSI error, an empty slot or an unsupported
+  device means the drive answered, and those are thrown as before.
+- Multi-unit card readers keep the old path: an empty slot can fail INQUIRY the same way
+  (#166, #255), and a reset per slot would only add time.
+- The short budget applies inside `init()` only. Reads and writes keep 6 attempts.
+
+The `toString`s: the #304 log named the failing command `S3.c@1078802`, and #289 and #284
+had `O3.c@…`. That is `Object.toString` of a class R8 renamed in the release build (in a
+minified build of this commit, `ScsiInquiry` becomes `k3.d`). String literals survive R8.
+
+`PortResetOnOpenTest`: a fake drive that fails every bulk read until `resetDevice()`. On
+the old path it fails after 6 INQUIRYs with no port reset. With the fix it opens after 2
+INQUIRYs and one reset. Also covered: a drive that stays stuck, a failed reset, a SCSI
+error (no reset), reads keeping 6 attempts, and the command names.
 
 ## V31: an empty card-reader slot opened as a 2 TiB drive
 
