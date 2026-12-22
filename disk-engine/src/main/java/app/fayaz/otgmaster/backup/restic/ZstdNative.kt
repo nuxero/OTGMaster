@@ -23,4 +23,14 @@ object ZstdNative {
     @JvmStatic
     @Throws(IOException::class)
     external fun decompress(src: ByteArray, offset: Int, length: Int, expected: Int): ByteArray
+
+    /**
+     * As [decompress] with -1, but refuses a frame that would decompress to more than [limit]
+     * bytes before allocating for it, whether the frame states its size or not: for a caller
+     * that knows only an upper bound. Btrfs's limit on an extent's size does not bind what its
+     * zstd frame says, and a frame of a few KiB can state, or expand to, gigabytes.
+     */
+    @JvmStatic
+    @Throws(IOException::class)
+    external fun decompressAtMost(src: ByteArray, offset: Int, length: Int, limit: Int): ByteArray
 }
