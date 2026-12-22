@@ -153,8 +153,12 @@ Btrfs is read-only, in Kotlin (`disk-engine/.../btrfs/`), and has three host tes
   btrfs subvolume snapshot home snap; echo "after snapshot" > home/later.txt
   btrfs subvolume create gone; echo bye > gone/x; btrfs subvolume delete gone
   ln -s zstd/text.txt link; mkfifo fifo; sync
-  find . -type f | sort | while read f; do sha256sum "$f"; done > manifest   # BTRFS_SHA256
+  find . -type f | sort | while IFS= read -r f; do sha256sum "$f"; done > /tmp/manifest   # BTRFS_SHA256
   ```
+
+  The manifest goes outside the volume, then off the VM as `BTRFS_SHA256`. Written into the
+  volume, it would hash itself half-written, and `BtrfsKernelImageTest` compares it with every
+  regular file on the image, so a manifest on the image fails the test either way.
 
   `snap/nested` is the empty folder Linux shows for a subvolume a snapshot did not take. A
   second image, written the same way and then cut off by `echo b > /proc/sysrq-trigger`

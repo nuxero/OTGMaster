@@ -15,7 +15,7 @@ import java.security.MessageDigest
  * BtrfsFileSystem against a volume Linux itself wrote, not mkfs.btrfs: compressed by the kernel,
  * overwritten in place, preallocated, snapshotted. Set BTRFS_IMAGE to the image and BTRFS_SHA256
  * to `sha256sum` output Linux took of every regular file on it ("<hash>  ./path", one per line,
- * as `find . -type f | xargs sha256sum` writes). Every file must read back to its hash, and
+ * as the `find . -type f | sort | ... sha256sum` line in TEST_DATA.md writes, outside the volume). Every file must read back to its hash, and
  * the reader must list exactly those files. Skipped otherwise: the image is not in the
  * repository. `docs/TEST_DATA.md` §1.3 says how one was made.
  */
