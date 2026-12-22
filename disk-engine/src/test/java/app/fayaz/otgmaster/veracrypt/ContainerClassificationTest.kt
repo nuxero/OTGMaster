@@ -17,10 +17,13 @@ import java.util.Random
  */
 class ContainerClassificationTest {
 
-    private class MemoryDevice(private val data: ByteArray) : RawBlockDevice {
+    /** Reads of any block in [failing] throw, as a bad sector does. */
+    private class MemoryDevice(private val data: ByteArray, private val failing: LongRange = LongRange.EMPTY) : RawBlockDevice {
         override val blockSize = 512
         override val blockCount = (data.size / 512).toLong()
         override fun readBlocks(startBlock: Long, blockCount: Int): ByteArray {
+            if (startBlock <= failing.last && failing.first < startBlock + blockCount)
+                throw java.io.IOException("unreadable sector at $startBlock")
             val off = (startBlock * 512).toInt()
             return data.copyOfRange(off, off + blockCount * 512)
         }
@@ -34,7 +37,7 @@ class ContainerClassificationTest {
     private val luks1At = 6144L
     private val randomAt = 8192L
 
-    private fun buildDevice(): MemoryDevice {
+    private fun buildDevice(failing: LongRange = LongRange.EMPTY): MemoryDevice {
         val disk = ByteArray(10240 * 512)
 
         // MBR: four primary entries, 2048 sectors each.
@@ -75,7 +78,7 @@ class ContainerClassificationTest {
         Random(42).nextBytes(rnd)
         rnd.copyInto(disk, r)
 
-        return MemoryDevice(disk)
+        return MemoryDevice(disk, failing)
     }
 
     private fun typeAt(startBlock: Long): ContainerType =
@@ -126,6 +129,41 @@ class ContainerClassificationTest {
         val c = VeraCryptUnlocker().probeCandidates(device).single()
         assertEquals(ContainerType.UNENCRYPTED, c.containerType)
         assertEquals("Btrfs", app.fayaz.otgmaster.fs.PlainPartitions.detect(device, listOf(c)).single().filesystemName)
+    }
+
+    /**
+     * The read at 64 KiB for Btrfs is optional. When it fails, what the first four sectors say
+     * still decides: a LUKS header is LUKS, and an unidentifiable volume stays the VeraCrypt
+     * guess, rather than both becoming UNKNOWN and dropping out of the unlock form.
+     */
+    @Test
+    fun aFailedBtrfsProbeKeepsWhatTheFirstSectorsSay() {
+        fun probeOf(start: Long) = start + 0x10000 / 512
+        val luks = VeraCryptUnlocker().probeCandidates(buildDevice(probeOf(luks1At)..probeOf(luks1At) + 7))
+        assertEquals(ContainerType.LUKS1, luks.single { it.startBlock == luks1At }.containerType)
+        val random = VeraCryptUnlocker().probeCandidates(buildDevice(probeOf(randomAt)..probeOf(randomAt) + 7))
+        assertEquals(ContainerType.VERACRYPT, random.single { it.startBlock == randomAt }.containerType)
+    }
+
+    /**
+     * A partition too small to hold a Btrfs superblock: the bytes 64 KiB into it belong to what
+     * follows, and a Btrfs signature there must not make it a plain Btrfs partition.
+     */
+    @Test
+    fun theBtrfsProbeStaysInsideASmallPartition() {
+        val disk = ByteArray(4096 * 512)
+        val start = 2048
+        val length = 32   // sectors: 16 KiB, so 64 KiB in is outside it
+        val o = 446
+        disk[o + 4] = 0x83.toByte()
+        for (b in 0..3) disk[o + 8 + b] = ((start shr (8 * b)) and 0xFF).toByte()
+        for (b in 0..3) disk[o + 12 + b] = ((length shr (8 * b)) and 0xFF).toByte()
+        disk[510] = 0x55.toByte(); disk[511] = 0xAA.toByte()
+        "_BHRfS_M".toByteArray(Charsets.US_ASCII).copyInto(disk, start * 512 + 0x10040)
+        val device = MemoryDevice(disk)
+        val c = VeraCryptUnlocker().probeCandidates(device).single()
+        assertEquals(ContainerType.VERACRYPT, c.containerType)
+        assertEquals(emptyList<Any>(), app.fayaz.otgmaster.fs.PlainPartitions.detect(device, listOf(c.copy(containerType = ContainerType.UNENCRYPTED))))
     }
 
     @Test
