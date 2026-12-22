@@ -39,6 +39,14 @@ object UasDescriptors {
      * The UAS pipes of [interfaceNumber], or null with the reason in [why] when the
      * descriptors do not describe a complete UAS setting there.
      */
+    /**
+     * Whether UasBlockDevice can run on [interfaceNumber]'s UAS setting: all four pipes, and
+     * streams, which a drive offers only at SuperSpeed. The opener's test, and the one
+     * UasCommunication applies.
+     */
+    fun usable(raw: ByteArray?, interfaceNumber: Int): Boolean =
+        raw != null && (parse(raw, interfaceNumber)?.maxStreams ?: 0) > 0
+
     fun parse(raw: ByteArray, interfaceNumber: Int, why: (String) -> Unit = {}): UasPipes? {
         var i = 0
         var inUas = false

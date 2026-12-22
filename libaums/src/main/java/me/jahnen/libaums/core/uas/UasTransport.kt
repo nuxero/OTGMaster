@@ -35,6 +35,13 @@ interface UasTransport {
     /** Clears a halt on a pipe after a stall. */
     @Throws(IOException::class)
     fun clearHalt(endpointAddress: Int)
+
+    /**
+     * Resets the drive (USBDEVFS_RESET) and sets the connection up again, streams included,
+     * which ends every command still running in it. [streams] may be smaller afterwards.
+     */
+    @Throws(IOException::class)
+    fun resetDevice()
 }
 
 class UasTimeout(message: String) : IOException(message)

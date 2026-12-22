@@ -20,10 +20,15 @@ class LibaumsRawBlockDevice(
      */
     private val onTransferSizeLowered: (Int) -> Unit = {},
     /**
-     * Bulk-Only Mass Storage Resets sent so far, by libaums (local patch V25). A
-     * parameter so tests can stand in for a drive that resets; see [replayRecentWrites].
+     * Resets libaums sent so far: Bulk-Only Mass Storage Resets (local patch V25), or the
+     * device resets UAS makes after a timeout (V32). A parameter so tests can stand in for a
+     * drive that resets; see [replayRecentWrites].
      */
-    private val bulkResets: () -> Long = { (driver as? me.jahnen.libaums.core.driver.scsi.ScsiBlockDevice)?.resets ?: 0L },
+    private val bulkResets: () -> Long = {
+        (driver as? me.jahnen.libaums.core.driver.scsi.ScsiBlockDevice)?.resets
+            ?: (driver as? me.jahnen.libaums.core.uas.UasBlockDevice)?.resets
+            ?: 0L
+    },
     /**
      * What Android sees of this drive right now, for the log, asked once when the drive
      * stops answering for good. Ten reports (#170 to #289) end with "Could not claim
