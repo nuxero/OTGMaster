@@ -143,7 +143,7 @@
           <li><strong>APFS (Encrypted)</strong>: the password goes to the filesystem reader, which unwraps the volume key itself</li>
         </ul>
       </li>
-      <li>Feeds the decrypted block device into a userspace filesystem reader (FAT32 via libaums, exFAT via a vendored native <code>libexfat</code>, ext4 via a pure-Kotlin driver, NTFS via a vendored <code>libntfs-3g</code>, APFS, read-only, via a vendored <code>libfsapfs</code>, HFS+, read-only, via a vendored <code>libfshfs</code>, and Btrfs, read-only, via a pure-Kotlin reader).</li>
+      <li>Feeds the decrypted block device into a userspace filesystem reader (FAT32 via libaums, exFAT via a vendored native <code>libexfat</code>, ext4 via a pure-Kotlin driver, NTFS via a vendored <code>libntfs-3g</code>, APFS, read-only, via a vendored <code>libfsapfs</code>, HFS+, read-only, via a vendored <code>libfshfs</code>, and Btrfs, read-only, via a Kotlin reader that decodes zstd-compressed extents with the vendored native <code>zstd</code> decoder).</li>
       <li>Shows files in the app and through a <code>DocumentsProvider</code>, so other apps (Files, Gallery, etc.) can browse the unlocked volume.</li>
       <li>Formats and encrypts from a mounted drive's actions (on the card when they fit, else under <strong>More actions</strong>), after the user types ERASE:
         <ul>
