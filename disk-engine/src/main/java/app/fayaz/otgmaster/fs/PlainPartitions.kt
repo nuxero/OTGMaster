@@ -29,7 +29,7 @@ object PlainPartitions {
             val available = device.blockCount - startBlock
             if (available <= 0) return@mapNotNull null
             val data = try {
-                FilesystemDetector.readHead(device, startBlock)
+                FilesystemDetector.readHead(device, startBlock, candidate.blockCount)
             } catch (_: Exception) { return@mapNotNull null }
             val fs = FilesystemDetector.detectFromBytes(data)
             if (fs is DetectedFilesystem.Supported) {

@@ -101,7 +101,7 @@ class VeraCryptUnlocker {
             // Btrfs's at 64 KiB, after 64 KiB of zeros that would read as VeraCrypt.
             val available = device.blockCount - startBlock
             val sector = if (available <= 0) device.readBlocks(startBlock, 1)
-                else FilesystemDetector.readHead(device, startBlock)
+                else FilesystemDetector.readHead(device, startBlock, blockCount)
             // BitLocker first: a BitLocker To Go volume begins with a genuine FAT32
             // boot sector (its discovery volume), which the filesystem check below
             // would take for an unencrypted partition.

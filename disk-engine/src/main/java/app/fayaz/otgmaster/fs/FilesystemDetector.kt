@@ -50,11 +50,19 @@ object FilesystemDetector {
      * Still four blocks, read as before, when they name a filesystem. Only when they name none
      * is the Btrfs superblock read too, and the result is then [HEAD_BYTES] long, zeros between
      * the two reads. So a probe of any other filesystem costs the same I/O as before.
+     *
+     * [blockCount] is the volume's length when known (null: to the end of [device]). The
+     * second read stays inside it: on a partition smaller than 68 KiB the Btrfs offset lies in
+     * whatever follows, and a Btrfs signature there classified the partition as plain Btrfs.
+     * The second read is optional: if it fails, the four blocks are returned as they were
+     * before Btrfs, so a LUKS, BitLocker or VeraCrypt header the first read holds still
+     * classifies as that container rather than Unknown.
      */
-    fun readHead(device: RawBlockDevice, startBlock: Long): ByteArray {
+    fun readHead(device: RawBlockDevice, startBlock: Long, blockCount: Long? = null): ByteArray {
         // minOf on Long first: blockCount.toInt() wraps negative above 2^31 blocks (1 TiB
         // of 512-byte sectors), the read then threw, and every such volume showed as Unknown.
-        val available = device.blockCount - startBlock
+        val toEnd = device.blockCount - startBlock
+        val available = if (blockCount == null) toEnd else minOf(blockCount, toEnd)
         if (available <= 0) return ByteArray(0)
         val first = device.readBlocks(startBlock, minOf(4L, available).toInt())
         val bs = device.blockSize
@@ -62,7 +70,12 @@ object FilesystemDetector {
         val superBlocks = (BTRFS_SUPER + 4096 + bs - 1) / bs - superStart
         if (detectFromBytes(first) !is DetectedFilesystem.Unknown || superStart + superBlocks > available) return first
         val head = first.copyOf(HEAD_BYTES)
-        val sb = device.readBlocks(startBlock + superStart, superBlocks.toInt())
+        val sb = try {
+            device.readBlocks(startBlock + superStart, superBlocks.toInt())
+        } catch (e: Exception) {
+            app.fayaz.otgmaster.core.EngineLog.logFailure("detect", "Could not read the Btrfs superblock at 64 KiB", e)
+            return first
+        }
         System.arraycopy(sb, 0, head, (superStart * bs).toInt(), minOf(sb.size, HEAD_BYTES - (superStart * bs).toInt()))
         return head
     }

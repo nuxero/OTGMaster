@@ -404,7 +404,7 @@ object MountCoordinator {
         if (candidate.containerType == ContainerType.UNENCRYPTED) {
             val available = device.blockCount - candidate.startBlock
             val plain = if (available <= 0) DetectedFilesystem.Unknown else
-                FilesystemDetector.detectFromBytes(FilesystemDetector.readHead(device, candidate.startBlock))
+                FilesystemDetector.detectFromBytes(FilesystemDetector.readHead(device, candidate.startBlock, candidate.blockCount))
             log(appContext.getString(R.string.log_volume_not_encrypted, candidate.label, plain.displayName))
             return UnlockOutcome.NotMounted
         }
@@ -2236,7 +2236,7 @@ object MountCoordinator {
                 all, plain.map { it.startBlock }.toSet(), opened.blockDevice.blockSize, ::formatSizeForLog,
             ) { c ->
                 runCatching {
-                    FilesystemDetector.detectFromBytes(FilesystemDetector.readHead(opened.blockDevice, c.startBlock))
+                    FilesystemDetector.detectFromBytes(FilesystemDetector.readHead(opened.blockDevice, c.startBlock, c.blockCount))
                 }.getOrDefault(DetectedFilesystem.Unknown)
             }.forEach { skipped += "$displayName · $it" }
             app.fayaz.otgmaster.UsbDeviceCandidate(opened.deviceKey, displayName, opened.blockDevice, unlockable, plain, all.size - unlockable.size)
