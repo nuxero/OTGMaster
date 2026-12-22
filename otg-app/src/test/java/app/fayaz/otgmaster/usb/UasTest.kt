@@ -3,6 +3,7 @@ package app.fayaz.otgmaster.usb
 import me.jahnen.libaums.core.driver.scsi.TransportGaveUp
 import me.jahnen.libaums.core.driver.scsi.commands.ScsiInquiry
 import me.jahnen.libaums.core.driver.scsi.commands.ScsiTestUnitReady
+import me.jahnen.libaums.core.driver.scsi.commands.sense.MediaNotInserted
 import me.jahnen.libaums.core.driver.scsi.commands.sense.MediumError
 import me.jahnen.libaums.core.uas.UasBlockDevice
 import me.jahnen.libaums.core.uas.UasDescriptors
@@ -131,10 +132,24 @@ class UasTest {
 
     // ── The block device, against a fake UAS drive ──────────────────────────────
 
-    /** A 1,953,525,168-block drive like the XS1000; sectors read back their LBA. */
-    private class FakeUasDrive(override val streams: Int = 16) : UasTransport {
+    /**
+     * A 1,953,525,168-block drive like the XS1000; sectors read back their LBA. [units] LUNs,
+     * those in [empty] without a medium; [version] is INQUIRY's ANSI version, and
+     * [reportLuns] whether it answers REPORT LUNS.
+     */
+    private class FakeUasDrive(
+        override var streams: Int = 16,
+        val units: Int = 1,
+        val empty: Set<Int> = emptySet(),
+        val version: Int = 0,
+        val reportLuns: Boolean = false,
+    ) : UasTransport {
         val opcodes = mutableListOf<Int>()
+        val luns = mutableListOf<Int>()
         val tags = mutableListOf<Int>()
+        var resets = 0
+        /** Streams a reset gets; null for as many as before. */
+        var streamsAfterReset: Int? = null
         /** Queued failures, consumed one per exchange before the drive answers normally. */
         val faults = ArrayDeque<String>()
         val cleared = mutableListOf<Int>()
@@ -147,21 +162,54 @@ class UasTest {
         ): UasTransport.Result {
             val cdb = commandIu.copyOfRange(16, 32)
             val op = cdb[0].toInt() and 0xFF
-            opcodes += op; tags += tag
+            val lun = commandIu[9].toInt() and 0xFF
+            opcodes += op; tags += tag; luns += lun
+            assertTrue("tag $tag outside $streams streams", tag in 1..streams)
             assertEquals("the IU's tag is the stream", tag, ((commandIu[2].toInt() and 0xFF) shl 8) or (commandIu[3].toInt() and 0xFF))
             when (faults.removeFirstOrNull()) {
                 "timeout" -> throw UasTimeout("UAS: no answer in $timeoutMs ms (tag $tag)")
                 "stall" -> throw UasStall(0x84, "UAS: data pipe stalled (tag $tag)")
                 "medium" -> return sense(status, tag, key = 3, asc = 0x11)
+                // What the native exchange reports since it stops at a terminal status: the
+                // Sense IU, and the data URB cancelled with nothing moved.
+                "recovered-short" -> return sense(status, tag, key = 1, asc = 0x17)
+                "recovered-full" -> {
+                    val r = answer(op, cdb, data, dataOffset, dataLength, lun)
+                    sense(status, tag, key = 1, asc = 0x17)
+                    return UasTransport.Result(34, r)
+                }
                 "busy" -> return sense(status, tag, key = -1, asc = 0, scsiStatus = 0x08)
                 "wrongtag" -> return good(status, tag + 1, 0)
             }
-            if (op == 0x00 && unitAttentionOnce) {                         // power on / reset occurred
+            if (op == 0x12) {
+                // INQUIRY reports no unit attention. Peripheral qualifier 3 past the last unit.
+                java.util.Arrays.fill(data!!, dataOffset, dataOffset + dataLength, 0)
+                if (lun >= units) data[dataOffset] = 0x7F
+                data[dataOffset + 2] = version.toByte()
+                return good(status, tag, dataLength)
+            }
+            if (op == 0xA0) {
+                if (!reportLuns) return sense(status, tag, key = 5, asc = 0x20)
+                java.util.Arrays.fill(data!!, dataOffset, dataOffset + dataLength, 0)
+                ByteBuffer.wrap(data, dataOffset, 4).order(ByteOrder.BIG_ENDIAN).putInt(8 * units)
+                for (u in 0 until units) data[dataOffset + 8 + u * 8 + 1] = u.toByte()
+                return good(status, tag, 8 + 8 * units)
+            }
+            if (lun >= units) return sense(status, tag, key = 5, asc = 0x25)  // LUN not supported
+            if (unitAttentionOnce) {                                        // power on / reset occurred
                 unitAttentionOnce = false
                 return sense(status, tag, key = 6, asc = 0x29)
             }
-            val moved = when (op) {
-                0x12 -> { java.util.Arrays.fill(data!!, dataOffset, dataOffset + dataLength, 0); dataLength }
+            if (lun in empty && op != 0x12) return sense(status, tag, key = 2, asc = 0x3A)   // no medium
+            return when (val moved = answer(op, cdb, data, dataOffset, dataLength, lun)) {
+                -1 -> sense(status, tag, key = 5, asc = 0x20)                 // invalid command
+                else -> good(status, tag, moved)
+            }
+        }
+
+        /** The data phase of [op]: bytes moved, or -1 for a command this drive does not know. */
+        private fun answer(op: Int, cdb: ByteArray, data: ByteArray?, dataOffset: Int, dataLength: Int, lun: Int): Int =
+            when (op) {
                 0x00 -> 0
                 0x25 -> {
                     ByteBuffer.wrap(data!!, dataOffset, 8).order(ByteOrder.BIG_ENDIAN).putInt(1953525167).putInt(512)
@@ -184,10 +232,8 @@ class UasTest {
                     }
                     dataLength
                 }
-                else -> return sense(status, tag, key = 5, asc = 0x20)       // invalid command
+                else -> -1
             }
-            return good(status, tag, moved)
-        }
 
         private fun good(status: ByteArray, tag: Int, moved: Int): UasTransport.Result {
             java.util.Arrays.fill(status, 0)
@@ -205,6 +251,12 @@ class UasTest {
         }
 
         override fun clearHalt(endpointAddress: Int) { cleared += endpointAddress }
+
+        override fun resetDevice() {
+            resets++
+            streamsAfterReset?.let { streams = it }
+            unitAttentionOnce = true
+        }
     }
 
     private fun opened(drive: FakeUasDrive = FakeUasDrive()) = UasBlockDevice(drive, 0).also { it.init() }
@@ -262,6 +314,114 @@ class UasTest {
         dev.read(42, buf)
         assertEquals(42L, ByteBuffer.wrap(buf.array(), 0, 8).long)
         assertEquals(listOf(0x84), drive.cleared)
+    }
+
+    @Test
+    fun `a timeout after init resets the drive before the retry, and counts it`() {
+        // The timed-out command is still in the drive; only a reset ends it.
+        val drive = FakeUasDrive()
+        val dev = opened(drive)
+        drive.faults += "timeout"
+        val out = ByteArray(512) { 7 }
+        dev.write(9, ByteBuffer.wrap(out))
+        assertEquals(1, drive.resets)
+        assertEquals(1L, dev.resets)
+        assertArrayEquals(out, drive.written[9L])
+    }
+
+    @Test
+    fun `a timeout during init does not reset`() {
+        val drive = FakeUasDrive()
+        drive.faults += "timeout"
+        val dev = opened(drive)
+        assertEquals(0, drive.resets)
+        assertEquals(0L, dev.resets)
+    }
+
+    @Test
+    fun `tags stay within the streams a reset leaves`() {
+        val drive = FakeUasDrive(streams = 16)
+        val dev = opened(drive)
+        drive.streamsAfterReset = 2
+        drive.faults += "timeout"
+        repeat(4) { dev.read(0, ByteBuffer.allocate(512)) }   // the fake asserts every tag
+        assertTrue(drive.tags.takeLast(4).toString(), drive.tags.takeLast(4).all { it in 1..2 })
+    }
+
+    @Test
+    fun `a terminal status with no data is the drive's error at once, not a retry`() {
+        // uas.c now ends the exchange when the Sense IU says CHECK CONDITION, instead of
+        // waiting for data that never comes and reporting a timeout.
+        val drive = FakeUasDrive()
+        val dev = opened(drive)
+        val before = drive.opcodes.size
+        drive.faults += "medium"
+        try { dev.read(0, ByteBuffer.allocate(512)); fail() } catch (e: MediumError) { }
+        assertEquals(1, drive.opcodes.size - before)
+    }
+
+    @Test
+    fun `a recovered error is accepted only with all its data`() {
+        val drive = FakeUasDrive()
+        val dev = opened(drive)
+        drive.faults += "recovered-short"
+        val buf = ByteBuffer.allocate(512)
+        dev.read(77, buf)
+        assertEquals(77L, ByteBuffer.wrap(buf.array(), 0, 8).long)
+        assertEquals("the short answer was asked again", listOf(0x28, 0x28), drive.opcodes.takeLast(2))
+
+        drive.faults += "recovered-full"
+        val again = ByteBuffer.allocate(512)
+        val count = drive.opcodes.size
+        dev.read(78, again)
+        assertEquals(78L, ByteBuffer.wrap(again.array(), 0, 8).long)
+        assertEquals(count + 1, drive.opcodes.size)
+    }
+
+    // ── Logical units ───────────────────────────────────────────────────────────
+
+    @Test
+    fun `a SCSI-3 drive's units come from REPORT LUNS`() {
+        val drive = FakeUasDrive(units = 2, version = 6, reportLuns = true)
+        assertEquals(listOf(0, 1), UasBlockDevice.discoverLuns(drive))
+        assertTrue(drive.opcodes.contains(0xA0))
+    }
+
+    @Test
+    fun `without REPORT LUNS the units are asked one by one, as Linux does`() {
+        val refuses = FakeUasDrive(units = 2, version = 6, reportLuns = false)
+        assertEquals(listOf(0, 1), UasBlockDevice.discoverLuns(refuses))
+        val scsi2 = FakeUasDrive(units = 2, version = 2, reportLuns = true)
+        assertEquals(listOf(0, 1), UasBlockDevice.discoverLuns(scsi2))
+        assertTrue("REPORT LUNS sent to a SCSI-2 drive", !scsi2.opcodes.contains(0xA0))
+    }
+
+    @Test
+    fun `a single drive is one unit, and a drive that does not answer is LUN 0`() {
+        assertEquals(listOf(0), UasBlockDevice.discoverLuns(FakeUasDrive()))
+        val silent = FakeUasDrive()
+        silent.faults += "timeout"
+        assertEquals(listOf(0), UasBlockDevice.discoverLuns(silent))
+        assertEquals("a timed-out probe may leave its command in the drive", 1, silent.resets)
+    }
+
+    @Test
+    fun `a card reader with an empty first slot opens its second`() {
+        val drive = FakeUasDrive(units = 2, empty = setOf(0), version = 6, reportLuns = true)
+        val luns = UasBlockDevice.discoverLuns(drive)
+        val dev = pickLun(luns.size, open = { i -> UasBlockDevice(drive, luns[i].toByte()).also { it.init() } },
+            reads = { true }, log = {})
+        assertEquals(1953525168L, dev.blocks)
+        assertEquals(1, drive.luns.last())
+        try { UasBlockDevice(drive, 0).init(); fail() } catch (e: MediaNotInserted) { }
+    }
+
+    @Test
+    fun `a UAS setting is usable only with all four pipes and streams`() {
+        assertTrue(UasDescriptors.usable(xs1000(), 0))
+        assertTrue(!UasDescriptors.usable(null, 0))
+        assertTrue(!UasDescriptors.usable(xs1000(streamsLog2 = 0), 0))
+        assertTrue(!UasDescriptors.usable(iface(0, 1, 2, 0x62) + ep(0x01) + pipe(1) + ep(0x82) + pipe(2), 0))
     }
 
     @Test

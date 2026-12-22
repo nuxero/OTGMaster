@@ -12,6 +12,7 @@ import me.jahnen.libaums.core.driver.scsi.commands.ScsiReadCapacity16
 import me.jahnen.libaums.core.driver.scsi.commands.ScsiReadCapacity16Response
 import me.jahnen.libaums.core.driver.scsi.commands.ScsiReadCapacityResponse
 import me.jahnen.libaums.core.driver.scsi.commands.ScsiReadWrite16
+import me.jahnen.libaums.core.driver.scsi.commands.ScsiReportLuns
 import me.jahnen.libaums.core.driver.scsi.commands.ScsiTestUnitReady
 import me.jahnen.libaums.core.driver.scsi.commands.ScsiWrite10
 import me.jahnen.libaums.core.driver.scsi.commands.sense.InitRequired
@@ -38,6 +39,12 @@ import java.nio.ByteBuffer
  * retried; a timeout is retried with a new tag. After [MAX_ATTEMPTS] the command throws
  * TransportGaveUp with the message ScsiBlockDevice uses, so the app's handling of a drive
  * that stopped answering is the same for both transports.
+ *
+ * A timeout after [init] resets the drive before the retry (see [resets]): discarding the
+ * URBs leaves the command running in the drive, where a WRITE could land after a newer one
+ * to the same blocks, or a READ's data arrive on the stream a later command with the same
+ * tag waits on. Linux's uas driver does the same: its abort handler only kills the URBs, and
+ * the SCSI error handler then resets the device.
  */
 class UasBlockDevice(private val transport: UasTransport, private val lun: Byte) : BlockDeviceDriver {
 
@@ -56,7 +63,16 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
 
     private val status = ByteArray(STATUS_BUFFER)
     private var lastTag = 0
-    private val maxTag = transport.streams.coerceIn(1, MAX_TAGS)
+    // Read at each command: a reset allocates the streams again, and may get fewer.
+    private val maxTag get() = transport.streams.coerceIn(1, MAX_TAGS)
+
+    /**
+     * Device resets this driver made after a timeout. LibaumsRawBlockDevice writes its
+     * recent writes again when this moves, as it does after a Bulk-Only reset.
+     */
+    @Volatile
+    var resets = 0L
+        private set
 
     private val read10 = ScsiRead10(lun = lun)
     private val write10 = ScsiWrite10(lun = lun)
@@ -155,12 +171,39 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
         return deviceOffset + bytes / blockSize - 1 > 0xffff_ffffL
     }
 
+    /** INQUIRY of this unit, one attempt and no reset: what [discoverLuns] asks each unit. */
+    @Synchronized
+    @Throws(IOException::class)
+    fun inquireOnce(): ScsiInquiryResponse {
+        val b = ByteBuffer.allocate(36)
+        transferCommand(ScsiInquiry(36, lun), b, attempts = 1, mayReset = false)
+        b.clear()
+        return ScsiInquiryResponse.read(b)
+    }
+
+    /** REPORT LUNS, one attempt and no reset: the units the drive lists. */
+    @Synchronized
+    @Throws(IOException::class)
+    fun reportLunsOnce(): List<Int> {
+        val b = ByteBuffer.allocate(REPORT_LUNS_BYTES)
+        val moved = transferCommand(ScsiReportLuns(REPORT_LUNS_BYTES), b, attempts = 1, mayReset = false)
+        return ScsiReportLuns.parse(b.array(), moved)
+    }
+
     /**
      * Sends [command] with [buffer]'s remaining bytes as its data phase, retrying stalls,
-     * timeouts and a busy drive. [fullLength]: a short data phase is an error (READ and
-     * WRITE); INQUIRY and the like may return less than they were allowed.
+     * timeouts and a busy drive; returns the bytes the data phase moved. [fullLength]: a short
+     * data phase is an error (READ and WRITE); INQUIRY and the like may return less than they
+     * were allowed. [attempts] overrides the budget; [mayReset] false keeps a timeout from
+     * resetting the drive (LUN discovery, which runs before any data is written).
      */
-    private fun transferCommand(command: CommandBlockWrapper, buffer: ByteBuffer, fullLength: Boolean = false) {
+    private fun transferCommand(
+        command: CommandBlockWrapper,
+        buffer: ByteBuffer,
+        fullLength: Boolean = false,
+        attempts: Int? = null,
+        mayReset: Boolean = true,
+    ): Int {
         val length = command.dCbwDataTransferLength
         val dataIn = command.direction == CommandBlockWrapper.Direction.IN
         require(length <= buffer.remaining()) { "$command needs $length bytes, the buffer has ${buffer.remaining()}" }
@@ -171,8 +214,8 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
 
         val failures = mutableListOf<String>()
         var last: IOException? = null
-        val attempts = initTransferAttempts?.takeIf { initializing }?.coerceIn(1, MAX_ATTEMPTS) ?: MAX_ATTEMPTS
-        for (attempt in 0 until attempts) {
+        val budget = attempts ?: initTransferAttempts?.takeIf { initializing }?.coerceIn(1, MAX_ATTEMPTS) ?: MAX_ATTEMPTS
+        for (attempt in 0 until budget) {
             val tag = lastTag % maxTag + 1
             lastTag = tag
             try {
@@ -188,14 +231,21 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
                         }
                         if (array != null && !direct && dataIn) buffer.duplicate().put(array, 0, result.dataLength)
                         if (failures.isNotEmpty()) UsbDiagnostics.report("libaums: UAS $command recovered after ${summary(failures)}")
-                        return
+                        return result.dataLength
                     }
                     UasIu.STATUS_CHECK_CONDITION -> {
                         try {
                             checkSense(st.sense)
-                            // NO SENSE or RECOVERED ERROR: the command completed.
+                            // NO SENSE or RECOVERED ERROR: the command completed, if all its data
+                            // moved. A short one is asked again rather than accepted with the
+                            // rest of the buffer unread (or unwritten); Bulk-Only never accepts it.
+                            if (fullLength && result.dataLength != length) {
+                                failures += "NO SENSE or RECOVERED ERROR with ${result.dataLength} of $length bytes"
+                                Thread.sleep(100)
+                                continue
+                            }
                             if (array != null && !direct && dataIn) buffer.duplicate().put(array, 0, result.dataLength)
-                            return
+                            return result.dataLength
                         } catch (e: NotReadyTryAgain) {
                             failures += "${e.javaClass.simpleName}: ${e.message}"
                             Thread.sleep(100)
@@ -216,6 +266,17 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
             } catch (e: UasTimeout) {
                 failures += "${e.message}"
                 last = e
+                // Not while init runs: the opener's short budget handles a drive that does not
+                // answer then, and a reset there races Android's uas driver (#304).
+                if (mayReset && !initializing && attempt + 1 < budget) {
+                    try {
+                        transport.resetDevice()
+                        resets++
+                        failures += "reset"
+                    } catch (r: IOException) {
+                        failures += "reset failed: ${r.message}"
+                    }
+                }
             }
         }
         UsbDiagnostics.report("libaums: UAS $command gave up after ${summary(failures)}")
@@ -235,6 +296,50 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
         const val MAX_TAGS = 16
         /** One SuperSpeed packet; a Sense IU is at most 16 + 252 bytes. */
         const val STATUS_BUFFER = 1024
+        /** Room for 32 LUNs in a REPORT LUNS answer. */
+        private const val REPORT_LUNS_BYTES = 8 + 8 * 32
+        /** At most this many units: GET MAX LUN, which Bulk-Only uses, allows 16; readers have 1 to 4. */
+        const val MAX_LUNS = 8
+
+        /**
+         * The units of a UAS drive, as Linux's SCSI scan finds them: REPORT LUNS when LUN 0's
+         * INQUIRY says SCSI-3 or later, and otherwise, or when that fails or lists none, an
+         * INQUIRY of LUN 1, 2, ... up to [max], stopping at the first that does not answer or
+         * says no unit can be attached there. [0] if LUN 0 does not answer either, so a single
+         * drive opens as before. A unit that timed out may still hold its command, so the drive
+         * is reset then, before any data moves.
+         */
+        @JvmStatic
+        fun discoverLuns(transport: UasTransport, max: Int = MAX_LUNS, log: (String) -> Unit = {}): List<Int> {
+            var timedOut = false
+            fun <T> once(what: String, body: () -> T): T? = try {
+                body()
+            } catch (e: IOException) {
+                if (e is UasTimeout || e.cause is UasTimeout) timedOut = true
+                log("UAS: $what: ${e.message}")
+                null
+            }
+            try {
+                val lun0 = once("INQUIRY of LUN 0") { UasBlockDevice(transport, 0).inquireOnce() } ?: return listOf(0)
+                // The ANSI version in INQUIRY byte 2; Linux sends REPORT LUNS from 3 (SCSI-3) on.
+                if (lun0.spcVersion.toInt() and 0x0F >= 3) {
+                    once("REPORT LUNS") { UasBlockDevice(transport, 0).reportLunsOnce() }
+                        ?.filter { it < max }?.takeIf { it.isNotEmpty() }?.let { return it }
+                }
+                val found = mutableListOf(0)
+                for (lun in 1 until max) {
+                    val r = once("INQUIRY of LUN $lun") { UasBlockDevice(transport, lun.toByte()).inquireOnce() } ?: break
+                    // Peripheral qualifier 3: no unit can be attached at this LUN.
+                    if ((r.peripheralQualifier.toInt() and 0xFF) ushr 5 == 3) break
+                    found += lun
+                }
+                return found
+            } finally {
+                if (timedOut) {
+                    try { transport.resetDevice() } catch (e: IOException) { log("UAS: reset after LUN discovery: ${e.message}") }
+                }
+            }
+        }
 
         /**
          * Throws the SenseException [sense] describes, or returns for NO SENSE and

@@ -86,6 +86,18 @@ static int any_pending(const int *pending) {
     return pending[0] || pending[1] || pending[2];
 }
 
+/*
+ * Whether the reaped status URB ended the command without its data phase: a Sense IU whose
+ * SCSI status is not GOOD (a READ past the end, a medium error), or a Response IU. The drive
+ * then sends no data, so waiting for the data URB only runs into the timeout and loses the
+ * sense data. Linux's uas_stat_cmplt cancels the data URBs in both cases.
+ */
+static int status_ends_command(const struct usbdevfs_urb *u, const unsigned char *sbuf) {
+    if (u->status != 0 || u->actual_length < 4) return 0;
+    if (sbuf[0] == 0x04) return 1;                                       /* Response IU */
+    return sbuf[0] == 0x03 && u->actual_length >= 16 && sbuf[6] != 0;    /* Sense IU, not GOOD */
+}
+
 /* Discards what is still queued and waits (bounded) for the kernel to give it back. */
 static void discard_all(int fd, struct usbdevfs_urb *urbs, int *pending) {
     /* EINVAL means the URB has already completed: it is reaped below like the rest. */
@@ -104,8 +116,10 @@ static void discard_all(int fd, struct usbdevfs_urb *urbs, int *pending) {
 /*
  * One UAS command: status and data URBs on stream stream_id (0 = no streams), then the
  * Command IU. result[0..5]: status pipe (status, length), data pipe, command pipe.
- * Returns 0 when every URB completed (each with its own status), UAS_TIMEOUT, or
- * -errno when a submit or reap failed; result[6] says which URB a submit failed on.
+ * Returns 0 when every URB completed (each with its own status), or when the status URB
+ * ended the command early and the data URB was cancelled (reported then with status 0 and
+ * what it moved); UAS_TIMEOUT; or -errno when a submit or reap failed; result[6] says which
+ * URB a submit failed on.
  */
 JNIEXPORT jint JNICALL
 Java_me_jahnen_libaums_core_uas_UasNative_exchange(JNIEnv *env, jobject thiz, jint fd,
@@ -133,6 +147,7 @@ Java_me_jahnen_libaums_core_uas_UasNative_exchange(JNIEnv *env, jobject thiz, ji
     if (dbuf && !data_in) (*env)->GetByteArrayRegion(env, data, data_offset, data_length, (jbyte *) dbuf);
 
     int pending[U_COUNT] = { 0, 0, 0 };
+    int data_cancelled = 0;
     urbs[U_STATUS].type = USBDEVFS_URB_TYPE_BULK;
     urbs[U_STATUS].endpoint = (unsigned char) status_ep;
     urbs[U_STATUS].buffer = sbuf;
@@ -173,9 +188,20 @@ Java_me_jahnen_libaums_core_uas_UasNative_exchange(JNIEnv *env, jobject thiz, ji
             if (pfd.revents & (POLLERR | POLLHUP)) { ret = -ENODEV; break; }
             int r = reap_ready(fd, urbs, pending);
             if (r < 0) { ret = r; break; }
+            /* usbfs copied the status IU into sbuf when it reaped the URB. */
+            if (!pending[U_STATUS] && pending[U_DATA] && status_ends_command(&urbs[U_STATUS], sbuf)) {
+                data_cancelled = 1;   /* discard_all below cancels the data URB and reaps it */
+                break;
+            }
         }
     }
     if (any_pending(pending)) discard_all(fd, urbs, pending);
+    /* A data URB cancelled for that reason is not a failed transfer: the drive's status is
+     * the answer. If it is still not reaped, the leak path below reports a timeout. */
+    if (data_cancelled && !pending[U_DATA] &&
+            (urbs[U_DATA].status == -ECONNRESET || urbs[U_DATA].status == -ENOENT)) {
+        urbs[U_DATA].status = 0;
+    }
 
     out[0] = urbs[U_STATUS].status;  out[1] = urbs[U_STATUS].actual_length;
     out[2] = urbs[U_DATA].status;    out[3] = urbs[U_DATA].actual_length;
