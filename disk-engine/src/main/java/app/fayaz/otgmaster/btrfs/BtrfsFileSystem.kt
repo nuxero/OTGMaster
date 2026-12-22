@@ -44,27 +44,29 @@ class BtrfsFileSystem private constructor(private val volume: BtrfsVolume) : Fil
 
     // ---- Subvolumes ---------------------------------------------------------------------
 
-    private class Root(val bytenr: Long, val rootDirId: Long)
+    private class Root(val tree: BtrfsVolume.Tree, val rootDirId: Long)
 
     private val roots = HashMap<Long, Root?>()
 
     /** The tree of subvolume [id], or null when it does not exist or is being deleted. */
     private fun root(id: Long): Root? = roots.getOrPut(id) {
-        val item = volume.first(sb.root, id, BtrfsKey.ROOT_ITEM) ?: return@getOrPut null
+        val item = volume.first(sb.rootTree, id, BtrfsKey.ROOT_ITEM) ?: return@getOrPut null
         if (item.size < ROOT_ITEM_LEVEL + 1) throw BtrfsVolume.damaged("the root item of tree $id is ${item.size} bytes")
         val d = item.leaf
         val o = item.offset
         // A subvolume with no references left is being deleted by the cleaner.
         if (id != BtrfsVolume.FS_TREE_OBJECTID && BtrfsBytes.u32(d, o + ROOT_ITEM_REFS) == 0L) return@getOrPut null
-        Root(BtrfsBytes.u64(d, o + ROOT_ITEM_BYTENR), BtrfsBytes.u64(d, o + ROOT_ITEM_DIRID))
+        val tree = BtrfsVolume.Tree(BtrfsBytes.u64(d, o + ROOT_ITEM_BYTENR), BtrfsBytes.u64(d, o + ROOT_ITEM_GENERATION),
+            BtrfsBytes.u8(d, o + ROOT_ITEM_LEVEL))
+        Root(tree, BtrfsBytes.u64(d, o + ROOT_ITEM_DIRID))
     }
 
-    private fun tree(id: Long): Long = root(id)?.bytenr ?: throw BtrfsVolume.damaged("subvolume $id is missing")
+    private fun tree(id: Long): BtrfsVolume.Tree = root(id)?.tree ?: throw BtrfsVolume.damaged("subvolume $id is missing")
 
     /** The subvolume Linux mounts by default: the root tree's "default" entry, or the top level. */
     internal val defaultSubvolume: Long by lazy {
         locked {
-            dirItems(sb.root, sb.rootDirObjectId, "default".toByteArray())
+            dirItems(sb.rootTree, sb.rootDirObjectId, "default".toByteArray())
                 .firstOrNull { it.location.type == BtrfsKey.ROOT_ITEM }?.location?.objectId
                 ?: BtrfsVolume.FS_TREE_OBJECTID
         }
@@ -90,7 +92,7 @@ class BtrfsFileSystem private constructor(private val volume: BtrfsVolume) : Fil
     }
 
     /** The entries named [name] in directory [dir] of the tree at [root], found by name hash. */
-    private fun dirItems(root: Long, dir: Long, name: ByteArray): List<DirEntry> {
+    private fun dirItems(root: BtrfsVolume.Tree, dir: Long, name: ByteArray): List<DirEntry> {
         val item = volume.find(root, BtrfsKey(dir, BtrfsKey.DIR_ITEM, BtrfsChecksum.nameHash(name))) ?: return emptyList()
         return parseDirItems(item).filter { it.name.contentEquals(name) }
     }
@@ -108,7 +110,7 @@ class BtrfsFileSystem private constructor(private val volume: BtrfsVolume) : Fil
                 // A subvolume. A snapshot copies its parent's entries for nested subvolumes, but
                 // the subvolumes themselves stay where they were: Linux shows such an entry as an
                 // empty folder, recognised by having no back reference to this folder.
-                val ref = volume.find(sb.root, BtrfsKey(dir.tree, BtrfsKey.ROOT_REF, loc.objectId))
+                val ref = volume.find(sb.rootTree, BtrfsKey(dir.tree, BtrfsKey.ROOT_REF, loc.objectId))
                 if (ref == null || ref.size < 8 || BtrfsBytes.u64(ref.leaf, ref.offset) != dir.ino) {
                     BtrfsNode(dir.tree, EMPTY_SUBVOL_DIR, name, true, 0, dir.createdAt, dir.lastModified, dir.lastAccessed)
                 } else {
@@ -199,7 +201,7 @@ class BtrfsFileSystem private constructor(private val volume: BtrfsVolume) : Fil
     }
 
     /** The key of the extent item at or before [position] in [ino], found by descending the tree. */
-    private fun floorExtent(root: Long, ino: Long, position: Long): BtrfsKey? =
+    private fun floorExtent(root: BtrfsVolume.Tree, ino: Long, position: Long): BtrfsKey? =
         volume.floor(root, BtrfsKey(ino, BtrfsKey.EXTENT_DATA, position))?.key
             ?.takeIf { it.objectId == ino && it.type == BtrfsKey.EXTENT_DATA }
 
@@ -304,6 +306,7 @@ class BtrfsFileSystem private constructor(private val volume: BtrfsVolume) : Fil
 
         private const val INODE_ITEM_SIZE = 160
         private const val DIR_ITEM_HEADER = 30
+        private const val ROOT_ITEM_GENERATION = 160
         private const val ROOT_ITEM_DIRID = 168
         private const val ROOT_ITEM_BYTENR = 176
         private const val ROOT_ITEM_REFS = 216
