@@ -44,7 +44,9 @@ import java.nio.ByteBuffer
  * URBs leaves the command running in the drive, where a WRITE could land after a newer one
  * to the same blocks, or a READ's data arrive on the stream a later command with the same
  * tag waits on. Linux's uas driver does the same: its abort handler only kills the URBs, and
- * the SCSI error handler then resets the device.
+ * the SCSI error handler then resets the device. A reset that fails ends the command with
+ * TransportGaveUp at once, as Linux's handler returns FAILED, since the old command may
+ * still be running.
  */
 class UasBlockDevice(private val transport: UasTransport, private val lun: Byte) : BlockDeviceDriver {
 
@@ -274,7 +276,12 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
                         resets++
                         failures += "reset"
                     } catch (r: IOException) {
+                        // The timed-out command may still be running in the drive; sending
+                        // it again on a new tag could let the old WRITE land after a newer
+                        // one. Give up and leave the recovery to the caller.
                         failures += "reset failed: ${r.message}"
+                        UsbDiagnostics.report("libaums: UAS $command gave up after ${summary(failures)}")
+                        throw TransportGaveUp("UAS: the device reset after a timeout failed: ${r.message}", r)
                     }
                 }
             }

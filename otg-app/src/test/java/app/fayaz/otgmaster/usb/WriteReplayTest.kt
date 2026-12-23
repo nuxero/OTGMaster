@@ -173,6 +173,26 @@ class WriteReplayTest {
     }
 
     /**
+     * A read-back right after a write, whose read needs a reset that loses the blocks it
+     * reads (CodeRabbit on PR #1). The replay repaired the drive, but the read had already
+     * filled its buffer with the zeros the reset left, and returned them.
+     */
+    @Test
+    fun `a read whose reset lost the blocks it reads returns them as written`() {
+        val drive = LossyDrive()
+        val dev = device(drive)
+        val all = writeSequence(dev, 6_001L, 4, seed = 41)
+        val lastBlock = 6_001L + 4 * 128 - 1
+        drive.lostOnReadReset = lastBlock
+        drive.resetOnNextRead = true
+        val back = dev.readBlocks(lastBlock - 7, 8)
+        assertArrayEquals("the read returns what was written, not what the reset left",
+            all.copyOfRange(all.size - 8 * 512, all.size), back)
+        assertArrayEquals(all, onDisk(drive, 6_001L, all.size))
+        assertEquals(1L, dev.replays)
+    }
+
+    /**
      * D2L2EXFAT, Galaxy Tab A9+, 2026-11-21: a read at block 77,717,945 needed a reset, and
      * the replay wrote the last 904 KiB again from block 77,716,137, the oldest write still
      * in the window. Block 77,716,136 then held the wrong bytes: it begins the 4 KiB unit
