@@ -282,9 +282,7 @@ class LibaumsRawBlockDeviceOpener(private val context: Context) {
         }
         try {
             val luns = UasBlockDevice.discoverLuns(communication, log = log)
-            if (luns != listOf(0)) log("USB: UAS units: " + luns.joinToString {
-                if (it >= 0x4000) "${ScsiReportLuns.unit(it)} (flat addressing)" else "$it"
-            })
+            if (luns != listOf(0)) log("USB: UAS units: " + luns.joinToString { ScsiReportLuns.describe(it) })
             return pickLun(
                 luns.size,
                 open = { i ->

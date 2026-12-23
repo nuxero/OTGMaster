@@ -352,9 +352,14 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Int) 
             try {
                 val lun0 = once("INQUIRY of LUN 0") { UasBlockDevice(transport, 0).inquireOnce() } ?: return listOf(0)
                 // The ANSI version in INQUIRY byte 2; Linux sends REPORT LUNS from 3 (SCSI-3) on.
-                if (lun0.spcVersion.toInt() and 0x0F >= 3) {
+                val version = lun0.spcVersion.toInt() and 0x0F
+                log("UAS: LUN discovery: LUN 0's INQUIRY says ANSI version $version; " +
+                    if (version >= 3) "asking REPORT LUNS" else "asking each LUN in turn")
+                if (version >= 3) {
                     val listed = once("REPORT LUNS") { UasBlockDevice(transport, 0).reportLunsOnce() }
                     if (timedOut != null) return listOf(0)
+                    if (listed != null) log("UAS: REPORT LUNS lists " +
+                        (listed.joinToString { ScsiReportLuns.describe(it) }.ifEmpty { "nothing" }))
                     listed?.filter { ScsiReportLuns.unit(it) < max }?.takeIf { it.isNotEmpty() }?.let { return it }
                 }
                 val found = mutableListOf(0)
