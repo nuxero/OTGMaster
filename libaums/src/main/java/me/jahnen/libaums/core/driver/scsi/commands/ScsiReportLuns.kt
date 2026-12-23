@@ -34,8 +34,11 @@ class ScsiReportLuns(private val allocationLength: Int) :
         private const val OPCODE: Byte = 0xA0.toByte()
 
         /**
-         * The LUNs in a REPORT LUNS response of [length] bytes: single-level peripheral (0) or
-         * flat (1) addressing, the two USB bridges use, as 0..255; other forms are skipped.
+         * The LUNs in a REPORT LUNS response of [length] bytes, as the first two bytes of each
+         * entry: single-level peripheral addressing on bus 0 (0 to 255) or flat addressing
+         * (0x4000 to 0x7FFF), the two forms USB bridges use; other forms are skipped. The
+         * addressing method stays in the value, so the unit is addressed the way the drive
+         * listed it (Linux's scsilun_to_int keeps it too). [unit] gives the number in it.
          */
         fun parse(response: ByteArray, length: Int): List<Int> {
             if (length < 8) return emptyList()
@@ -44,13 +47,15 @@ class ScsiReportLuns(private val allocationLength: Int) :
             return (0 until n).mapNotNull { i ->
                 val b0 = response[8 + i * 8].toInt() and 0xFF
                 val b1 = response[9 + i * 8].toInt() and 0xFF
-                val lun = when (b0 shr 6) {
+                when (b0 shr 6) {
                     0 -> if (b0 and 0x3F == 0) b1 else null   // peripheral, bus 0
-                    1 -> ((b0 and 0x3F) shl 8) or b1           // flat
+                    1 -> (b0 shl 8) or b1                      // flat, method bits kept
                     else -> null
                 }
-                lun?.takeIf { it in 0..255 }
-            }.distinct().sorted()
+            }.distinct().sortedBy { unit(it) }
         }
+
+        /** The unit number in a LUN [parse] returned, without its addressing method. */
+        fun unit(lun: Int): Int = lun and 0x3FFF
     }
 }

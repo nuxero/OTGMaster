@@ -48,7 +48,18 @@ import java.nio.ByteBuffer
  * TransportGaveUp at once, as Linux's handler returns FAILED, since the old command may
  * still be running.
  */
-class UasBlockDevice(private val transport: UasTransport, private val lun: Byte) : BlockDeviceDriver {
+class UasBlockDevice(private val transport: UasTransport, private val lun: Int) : BlockDeviceDriver {
+
+    /** [lun] as a peripheral-addressed LUN, as the opener passes a unit number. */
+    constructor(transport: UasTransport, lun: Byte) : this(transport, lun.toInt() and 0xFF)
+
+    init {
+        require(lun in 0..0xFFFF) { "LUN address $lun" }
+    }
+
+    // The CBW's LUN byte, which the command classes take. Over UAS only the CDB of the
+    // wrapper is sent (UasIu.command), and the LUN goes in the Command IU's own field.
+    private val cbwLun = (lun and 0xFF).toByte()
 
     override var blockSize: Int = 0
         private set
@@ -64,7 +75,6 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
     private var initializing = false
 
     private val status = ByteArray(STATUS_BUFFER)
-    private var lastTag = 0
     // Read at each command: a reset allocates the streams again, and may get fewer.
     private val maxTag get() = transport.streams.coerceIn(1, MAX_TAGS)
 
@@ -76,10 +86,10 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
     var resets = 0L
         private set
 
-    private val read10 = ScsiRead10(lun = lun)
-    private val write10 = ScsiWrite10(lun = lun)
-    private val read16 = ScsiReadWrite16(write = false, lun = lun)
-    private val write16 = ScsiReadWrite16(write = true, lun = lun)
+    private val read10 = ScsiRead10(lun = cbwLun)
+    private val write10 = ScsiWrite10(lun = cbwLun)
+    private val read16 = ScsiReadWrite16(write = false, lun = cbwLun)
+    private val write16 = ScsiReadWrite16(write = true, lun = cbwLun)
 
     @Synchronized
     @Throws(IOException::class)
@@ -116,21 +126,21 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
 
     private fun initAttempt() {
         val inquiry = ByteBuffer.allocate(36)
-        transferCommand(ScsiInquiry(36, lun), inquiry)
+        transferCommand(ScsiInquiry(36, cbwLun), inquiry)
         inquiry.clear()
         val response = ScsiInquiryResponse.read(inquiry)
         if (response.peripheralQualifier.toInt() != 0 || response.peripheralDeviceType.toInt() != 0) {
             throw IOException("unsupported PeripheralQualifier or PeripheralDeviceType")
         }
-        transferCommand(ScsiTestUnitReady(lun), ByteBuffer.allocate(0))
+        transferCommand(ScsiTestUnitReady(cbwLun), ByteBuffer.allocate(0))
 
         val capacity = ByteBuffer.allocate(8)
-        transferCommand(ScsiReadCapacity(lun), capacity)
+        transferCommand(ScsiReadCapacity(cbwLun), capacity)
         capacity.clear()
         val c10 = ScsiReadCapacityResponse.read(capacity)
         if ((c10.logicalBlockAddress.toLong() and 0xffff_ffffL) == 0xffff_ffffL) {
             val buffer16 = ByteBuffer.allocate(ScsiReadCapacity16.RESPONSE_LENGTH)
-            transferCommand(ScsiReadCapacity16(lun), buffer16)
+            transferCommand(ScsiReadCapacity16(cbwLun), buffer16)
             buffer16.clear()
             val c16 = ScsiReadCapacity16Response.read(buffer16)
             blockSize = c16.blockLength
@@ -178,7 +188,7 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
     @Throws(IOException::class)
     fun inquireOnce(): ScsiInquiryResponse {
         val b = ByteBuffer.allocate(36)
-        transferCommand(ScsiInquiry(36, lun), b, attempts = 1, mayReset = false)
+        transferCommand(ScsiInquiry(36, cbwLun), b, attempts = 1, mayReset = false)
         b.clear()
         return ScsiInquiryResponse.read(b)
     }
@@ -218,11 +228,11 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
         var last: IOException? = null
         val budget = attempts ?: initTransferAttempts?.takeIf { initializing }?.coerceIn(1, MAX_ATTEMPTS) ?: MAX_ATTEMPTS
         for (attempt in 0 until budget) {
-            val tag = lastTag % maxTag + 1
-            lastTag = tag
+            val tag = transport.lastTag % maxTag + 1
+            transport.lastTag = tag
             try {
                 val result = transport.exchange(
-                    tag, UasIu.command(tag, lun.toInt(), command),
+                    tag, UasIu.command(tag, lun, command),
                     array, offset, length, dataIn, status, TIMEOUT_MS)
                 val st = UasIu.status(status, result.statusLength)
                 if (st.tag != tag) throw IOException("UAS: status for tag ${st.tag}, expected $tag")
@@ -313,16 +323,29 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
          * INQUIRY says SCSI-3 or later, and otherwise, or when that fails or lists none, an
          * INQUIRY of LUN 1, 2, ... up to [max], stopping at the first that does not answer or
          * says no unit can be attached there. [0] if LUN 0 does not answer either, so a single
-         * drive opens as before. A unit that timed out may still hold its command, so the drive
-         * is reset then, before any data moves.
+         * drive opens as before. The LUNs are as ScsiReportLuns.parse gives them.
+         *
+         * A command that times out ends the discovery with what was found so far, and the
+         * drive is not reset (review of PR #1). Linux resets it here and then goes on asking,
+         * but Linux owns the device. On Android a reset hands the drive back to the uas driver,
+         * which binds it again during the reset, and claiming it straight back is the race
+         * #304 is about; [init] avoids resets for that reason too. The command that timed out
+         * may still be in the drive, and its late answer would carry its tag: the tags are
+         * the connection's ([UasTransport.lastTag]), so the next command uses another one, and
+         * a READ or WRITE accepts only a full-length answer. Linux also stops a sequential
+         * scan at the first unit that does not answer. A drive that hangs on REPORT LUNS
+         * (Linux's NO_REPORT_LUNS quirk, Seagate 0bc2:331a) therefore opens as one unit.
+         *
+         * With fewer than two streams the tag cannot change, so then the drive is still reset
+         * after a timeout, before any data moves.
          */
         @JvmStatic
         fun discoverLuns(transport: UasTransport, max: Int = MAX_LUNS, log: (String) -> Unit = {}): List<Int> {
-            var timedOut = false
+            var timedOut: String? = null
             fun <T> once(what: String, body: () -> T): T? = try {
                 body()
             } catch (e: IOException) {
-                if (e is UasTimeout || e.cause is UasTimeout) timedOut = true
+                if (e is UasTimeout || e.cause is UasTimeout) timedOut = what
                 log("UAS: $what: ${e.message}")
                 null
             }
@@ -330,20 +353,29 @@ class UasBlockDevice(private val transport: UasTransport, private val lun: Byte)
                 val lun0 = once("INQUIRY of LUN 0") { UasBlockDevice(transport, 0).inquireOnce() } ?: return listOf(0)
                 // The ANSI version in INQUIRY byte 2; Linux sends REPORT LUNS from 3 (SCSI-3) on.
                 if (lun0.spcVersion.toInt() and 0x0F >= 3) {
-                    once("REPORT LUNS") { UasBlockDevice(transport, 0).reportLunsOnce() }
-                        ?.filter { it < max }?.takeIf { it.isNotEmpty() }?.let { return it }
+                    val listed = once("REPORT LUNS") { UasBlockDevice(transport, 0).reportLunsOnce() }
+                    if (timedOut != null) return listOf(0)
+                    listed?.filter { ScsiReportLuns.unit(it) < max }?.takeIf { it.isNotEmpty() }?.let { return it }
                 }
                 val found = mutableListOf(0)
                 for (lun in 1 until max) {
-                    val r = once("INQUIRY of LUN $lun") { UasBlockDevice(transport, lun.toByte()).inquireOnce() } ?: break
+                    val r = once("INQUIRY of LUN $lun") { UasBlockDevice(transport, lun).inquireOnce() } ?: break
                     // Peripheral qualifier 3: no unit can be attached at this LUN.
                     if ((r.peripheralQualifier.toInt() and 0xFF) ushr 5 == 3) break
                     found += lun
                 }
                 return found
             } finally {
-                if (timedOut) {
-                    try { transport.resetDevice() } catch (e: IOException) { log("UAS: reset after LUN discovery: ${e.message}") }
+                timedOut?.let { what ->
+                    if (transport.streams < 2) {
+                        log("UAS: LUN discovery: the $what timed out with ${transport.streams} stream, so the " +
+                            "next command would reuse its tag; resetting the drive")
+                        try { transport.resetDevice() } catch (e: IOException) { log("UAS: reset after LUN discovery: ${e.message}") }
+                    } else {
+                        log("UAS: LUN discovery stopped: the $what timed out (tag ${transport.lastTag}); not resetting, " +
+                            "the next command uses tag ${transport.lastTag % minOf(transport.streams, MAX_TAGS) + 1} " +
+                            "of ${transport.streams} streams")
+                    }
                 }
             }
         }

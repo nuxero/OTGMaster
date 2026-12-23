@@ -135,7 +135,9 @@ class UasTest {
     /**
      * A 1,953,525,168-block drive like the XS1000; sectors read back their LBA. [units] LUNs,
      * those in [empty] without a medium; [version] is INQUIRY's ANSI version, and
-     * [reportLuns] whether it answers REPORT LUNS.
+     * [reportLuns] whether it answers REPORT LUNS. [flat]: its units past 0 are addressed
+     * only by flat LUNs (0x40nn), as REPORT LUNS lists them; a peripheral LUN 1 is no unit.
+     * [reportLunsHangs]: REPORT LUNS times out, as on Seagate 0bc2:331a.
      */
     private class FakeUasDrive(
         override var streams: Int = 16,
@@ -143,7 +145,10 @@ class UasTest {
         val empty: Set<Int> = emptySet(),
         val version: Int = 0,
         val reportLuns: Boolean = false,
+        val flat: Boolean = false,
+        val reportLunsHangs: Boolean = false,
     ) : UasTransport {
+        override var lastTag = 0
         /** The next reset throws, as a failed USBDEVFS_RESET does. */
         var resetFails = false
         val opcodes = mutableListOf<Int>()
@@ -164,8 +169,15 @@ class UasTest {
         ): UasTransport.Result {
             val cdb = commandIu.copyOfRange(16, 32)
             val op = cdb[0].toInt() and 0xFF
-            val lun = commandIu[9].toInt() and 0xFF
-            opcodes += op; tags += tag; luns += lun
+            val address = ((commandIu[8].toInt() and 0xFF) shl 8) or (commandIu[9].toInt() and 0xFF)
+            opcodes += op; tags += tag; luns += address
+            // LUN 0 is all zeros in either form. Past it, only the form the drive lists names a unit.
+            val lun = when {
+                address == 0 -> 0
+                flat && address ushr 14 == 1 -> address and 0x3FFF
+                !flat && address < 0x100 -> address
+                else -> Int.MAX_VALUE
+            }
             assertTrue("tag $tag outside $streams streams", tag in 1..streams)
             assertEquals("the IU's tag is the stream", tag, ((commandIu[2].toInt() and 0xFF) shl 8) or (commandIu[3].toInt() and 0xFF))
             when (faults.removeFirstOrNull()) {
@@ -191,10 +203,14 @@ class UasTest {
                 return good(status, tag, dataLength)
             }
             if (op == 0xA0) {
+                if (reportLunsHangs) throw UasTimeout("UAS: no answer in $timeoutMs ms (tag $tag)")
                 if (!reportLuns) return sense(status, tag, key = 5, asc = 0x20)
                 java.util.Arrays.fill(data!!, dataOffset, dataOffset + dataLength, 0)
                 ByteBuffer.wrap(data, dataOffset, 4).order(ByteOrder.BIG_ENDIAN).putInt(8 * units)
-                for (u in 0 until units) data[dataOffset + 8 + u * 8 + 1] = u.toByte()
+                for (u in 0 until units) {
+                    if (flat && u > 0) data[dataOffset + 8 + u * 8] = 0x40
+                    data[dataOffset + 8 + u * 8 + 1] = u.toByte()
+                }
                 return good(status, tag, 8 + 8 * units)
             }
             if (lun >= units) return sense(status, tag, key = 5, asc = 0x25)  // LUN not supported
@@ -422,7 +438,59 @@ class UasTest {
         val silent = FakeUasDrive()
         silent.faults += "timeout"
         assertEquals(listOf(0), UasBlockDevice.discoverLuns(silent))
-        assertEquals("a timed-out probe may leave its command in the drive", 1, silent.resets)
+        assertEquals("a reset would hand the drive back to Android's uas driver (#304)", 0, silent.resets)
+    }
+
+    @Test
+    fun `a REPORT LUNS that times out ends discovery, without a reset, and the next command takes a new tag`() {
+        val drive = FakeUasDrive(units = 2, version = 6, reportLunsHangs = true)
+        val log = mutableListOf<String>()
+        assertEquals(listOf(0), UasBlockDevice.discoverLuns(drive, log = { log += it }))
+        assertEquals("INQUIRY of LUN 0, REPORT LUNS, and no INQUIRY of LUN 1 after the timeout",
+            listOf(0x12, 0xA0), drive.opcodes)
+        assertEquals(0, drive.resets)
+        assertTrue(log.toString(), log.any { it.startsWith("UAS: LUN discovery stopped: the REPORT LUNS timed out (tag 2)") })
+        // The unit then opened continues the connection's tags: its first command is not on
+        // the timed-out command's stream, where that command's late answer would arrive.
+        UasBlockDevice(drive, 0).init()
+        assertEquals(listOf(1, 2, 3), drive.tags.take(3))
+    }
+
+    @Test
+    fun `with one stream a timed-out discovery command is ended by a reset`() {
+        // One stream: every command uses tag 1, so only a reset keeps a late answer apart.
+        val drive = FakeUasDrive(streams = 1, units = 2, version = 6, reportLunsHangs = true)
+        val log = mutableListOf<String>()
+        assertEquals(listOf(0), UasBlockDevice.discoverLuns(drive, log = { log += it }))
+        assertEquals(1, drive.resets)
+        assertTrue(log.toString(), log.any { it.contains("resetting the drive") })
+    }
+
+    @Test
+    fun `a unit REPORT LUNS lists by flat address is addressed that way`() {
+        val drive = FakeUasDrive(units = 2, version = 6, reportLuns = true, flat = true)
+        val luns = UasBlockDevice.discoverLuns(drive)
+        assertEquals(listOf(0, 0x4001), luns)
+        val dev = UasBlockDevice(drive, luns[1]).also { it.init() }
+        assertEquals(1953525168L, dev.blocks)
+        assertEquals("the Command IU carries 40 01, not 00 01", 0x4001, drive.luns.last())
+        try { UasBlockDevice(drive, 1).init(); fail("a peripheral LUN 1 is another unit on this drive") } catch (e: IOException) { }
+    }
+
+    @Test
+    fun `REPORT LUNS keeps the addressing method`() {
+        val r = ByteArray(8 + 3 * 8)
+        r[3] = 24
+        r[8 + 8 + 1] = 2                         // peripheral 2
+        r[8 + 16] = 0x40; r[8 + 16 + 1] = 1      // flat 1
+        assertEquals(listOf(0, 0x4001, 2), me.jahnen.libaums.core.driver.scsi.commands.ScsiReportLuns.parse(r, r.size))
+        assertEquals(1, me.jahnen.libaums.core.driver.scsi.commands.ScsiReportLuns.unit(0x4001))
+    }
+
+    @Test
+    fun `a Command IU carries a flat LUN in its first two bytes`() {
+        val iu = UasIu.command(1, 0x4003, ScsiInquiry(36, 3))
+        assertEquals(0x40, iu[8].toInt()); assertEquals(0x03, iu[9].toInt())
     }
 
     @Test

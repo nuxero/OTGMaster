@@ -12,6 +12,7 @@ import me.jahnen.libaums.core.driver.BlockDeviceDriver
 import me.jahnen.libaums.core.driver.BlockDeviceDriverFactory
 import me.jahnen.libaums.core.driver.scsi.ScsiBlockDevice
 import me.jahnen.libaums.core.driver.scsi.TransportGaveUp
+import me.jahnen.libaums.core.driver.scsi.commands.ScsiReportLuns
 import me.jahnen.libaums.core.uas.UasBlockDevice
 import me.jahnen.libaums.core.uas.UasCommunication
 import me.jahnen.libaums.core.uas.UasDescriptors
@@ -281,16 +282,18 @@ class LibaumsRawBlockDeviceOpener(private val context: Context) {
         }
         try {
             val luns = UasBlockDevice.discoverLuns(communication, log = log)
-            if (luns != listOf(0)) log("USB: UAS units: ${luns.joinToString()}")
+            if (luns != listOf(0)) log("USB: UAS units: " + luns.joinToString {
+                if (it >= 0x4000) "${ScsiReportLuns.unit(it)} (flat addressing)" else "$it"
+            })
             return pickLun(
                 luns.size,
                 open = { i ->
-                    val driver = UasBlockDevice(communication, luns[i].toByte())
+                    val driver = UasBlockDevice(communication, luns[i])
                     // When uas had the drive: a short budget. More attempts did not help a drive
                     // that took a command and never answered (#304), and the error shows in about 10 s.
                     if (first) driver.initTransferAttempts = QUICK_INIT_ATTEMPTS
                     try { driver.init() } finally { driver.initTransferAttempts = null }
-                    wrap(device, driver, communication, luns[i], luns.size,
+                    wrap(device, driver, communication, ScsiReportLuns.unit(luns[i]), luns.size,
                         "UAS, %d streams, max packet %d B".format(communication.streams, communication.inEndpoint.maxPacketSize))
                 },
                 reads = { it.probeTransferSize() },
