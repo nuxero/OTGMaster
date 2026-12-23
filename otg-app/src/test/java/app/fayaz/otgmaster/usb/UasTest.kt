@@ -478,6 +478,15 @@ class UasTest {
     }
 
     @Test
+    fun `discovery logs what LUN 0 says and what REPORT LUNS lists`() {
+        val log = mutableListOf<String>()
+        UasBlockDevice.discoverLuns(FakeUasDrive(units = 2, version = 6, reportLuns = true, flat = true), log = { log += it })
+        assertEquals(listOf(
+            "UAS: LUN discovery: LUN 0's INQUIRY says ANSI version 6; asking REPORT LUNS",
+            "UAS: REPORT LUNS lists 0, 1 (flat)"), log)
+    }
+
+    @Test
     fun `REPORT LUNS keeps the addressing method`() {
         val r = ByteArray(8 + 3 * 8)
         r[3] = 24

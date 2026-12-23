@@ -57,5 +57,8 @@ class ScsiReportLuns(private val allocationLength: Int) :
 
         /** The unit number in a LUN [parse] returned, without its addressing method. */
         fun unit(lun: Int): Int = lun and 0x3FFF
+
+        /** A LUN [parse] returned, for the log: "1", or "1 (flat)" for flat addressing. */
+        fun describe(lun: Int): String = if (lun ushr 14 == 1) "${unit(lun)} (flat)" else "$lun"
     }
 }
