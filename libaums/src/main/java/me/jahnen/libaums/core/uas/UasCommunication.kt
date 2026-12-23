@@ -38,6 +38,8 @@ class UasCommunication(
     override var streams: Int = 0
         private set
 
+    override var lastTag: Int = 0
+
     override val inEndpoint: UsbEndpoint = endpoint(pipes.dataIn)
     override val outEndpoint: UsbEndpoint = endpoint(pipes.dataOut)
 

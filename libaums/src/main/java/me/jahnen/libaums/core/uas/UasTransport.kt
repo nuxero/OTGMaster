@@ -14,6 +14,14 @@ interface UasTransport {
     val streams: Int
 
     /**
+     * The tag the last command on this connection used, 0 before the first. Every
+     * UasBlockDevice on the connection continues from it, so the next command never reuses
+     * the tag of one that just timed out: LUN discovery's devices and the one that is then
+     * opened share one sequence, and a late answer to a discovery command cannot match it.
+     */
+    var lastTag: Int
+
+    /**
      * @param data the data phase's buffer, or null for a command without one
      * @param dataIn the direction of the data phase
      * @param status receives the IU the status pipe returned

@@ -504,7 +504,23 @@ So the drive is used in UAS mode, the way Android left it.
   Linux's SCSI scan does (`scsi_scan.c`): REPORT LUNS (new `ScsiReportLuns`) when LUN 0's
   INQUIRY reports SCSI-3 or later, and otherwise, or when that fails, an INQUIRY of each LUN
   up to 8 until one does not answer or reports peripheral qualifier 3. The opener passes them
-  to `pickLun`, so a two-slot reader with an empty first slot opens its second over UAS too.
+  to `pickLun`, so a two-slot reader with an empty first slot opens its second over UAS too,
+  as long as LUN 0 answers INQUIRY: if it does not, discovery returns LUN 0 alone.
+- **Discovery timeouts (second review of PR #1):** a command that times out ends discovery
+  with what was found so far, and the drive is not reset. It used to go on probing, on the
+  tag the timed-out command had used, since every temporary `UasBlockDevice` started its
+  tags at 1, and reset the drive afterwards. A reset on Android hands the drive back to the
+  uas driver, which binds again during it (usbfs has no reset hooks), and claiming it straight
+  back is the #304 race that `init` avoids resets for. The tags now belong to the connection
+  (`UasTransport.lastTag`), so the next command never takes the timed-out one's tag. With
+  fewer than two streams the tag cannot change, and the drive is then still reset. Linux
+  resets here and then tries LUN 1 (Linux owns the device); this stops one step earlier. A
+  drive that hangs on REPORT LUNS (Linux's `NO_REPORT_LUNS` quirk, Seagate 0bc2:331a)
+  opens as one unit.
+- **LUN addressing (second review of PR #1):** `ScsiReportLuns.parse` returns the first two
+  bytes of each LUN, the addressing method included, and `UasIu.command` sends them as they
+  came, as Linux does (`scsilun_to_int`, `int_to_scsilun`). A flat LUN 1 (`40 01`) used to
+  be sent as peripheral LUN 1 (`00 01`), which can be another unit or none.
 - **Usable UAS only (review of PR #1):** the opener treats a UAS setting as one only when it
   has all four pipes and streams (`UasDescriptors.usable`). Linux's `uas` binds below
   SuperSpeed too (`uas_use_uas_driver` asks for host streams only at SuperSpeed), so such a
@@ -522,8 +538,10 @@ timeout and stall, BUSY, giving up, a medium error, a status for the wrong tag, 
 descriptor-format sense; and since the review of PR #1, a reset after a timeout (none during
 init, tags within the streams it leaves), a terminal status answered at once, a short
 recovered error asked again, LUN discovery by REPORT LUNS and one by one, a card reader with
-an empty first slot, and which UAS settings are usable Since its second review: a failed
-reset that gives up. `WriteReplayTest` covers the read that is read again after the replay.
+an empty first slot, and which UAS settings are usable. Since its second review: a failed
+reset that gives up, a REPORT LUNS timeout that ends discovery without a reset (and with one
+on a single stream) and the tag after it, and flat LUNs from REPORT LUNS to the Command IU.
+`WriteReplayTest` covers the read that is read again after the replay.
 
 ## V31: an empty card-reader slot opened as a 2 TiB drive
 
