@@ -33,6 +33,23 @@ to a row here.
 
 ---
 
+## 2026-12-23: the second review of PR #1 on the XS1000 (Retroid Pocket 6)
+
+Benchmark build `0.5.6-bench (55) commit c3e00377-dirty`, from `test/uas-review-2`. The
+`-dirty` comes from untracked files only (the owner's prompt showed `[?]`, no modified
+files), so the APK holds `c3e0037`'s tree. Retroid Pocket 6 (Moorechip, Android 13, SDK 33,
+kernel 5.15.123), Kingston XS1000 1 TB (0951:1780) over UAS, plain Btrfs (`GAMES`, label
+KINGSTON), opened read-only. Not a prepared fixture volume, so nothing was written and no
+host `fsck` or baseline compare applies.
+
+| Field | Value |
+|---|---|
+| open | UAS, 16 streams, after a 0.6 s uas settle wait; discovery: LUN 0 ANSI version 6, REPORT LUNS lists 0; no timeout, no reset |
+| reopen | 4 unmount/remount cycles 2 to 3 s apart, each opened over UAS the same way; no timeout, no reset (on a build before `c3e0037`, without the discovery lines) |
+| benchmark | sections free, block, dir, path, seq, random, opens; screen off, flagged `THROTTLED`. No `BENCH/MANIFEST.txt`, so only freeSpace and the block reads ran (4 KiB 14.09, 64 KiB 99.84, 512 KiB 322.97, 4096 KiB 420.88 MB/s, not comparable). Report `otgbench-Retroid_Pocket_6-20261223-153231.txt` |
+| file copy | `Roms/Wii/Shonen Jump One Piece - Unlimited Adventure (USA).nkit.iso` copied from the drive to `/sdcard/Download` in the Bench app: sha256 `da154fd8…adff5d` on the phone and on the laptop (Linux's Btrfs, from the drive) **match** |
+| verdict | reads over UAS correct on this drive. Not covered on hardware: the read after a reset, a failed reset, a discovery timeout, flat LUNs, one stream; none happen on a healthy XS1000 |
+
 ## Commit hashes after the merge of #301
 
 Rebase-merged, one commit: the version bump after the v0.5.5 tag.
