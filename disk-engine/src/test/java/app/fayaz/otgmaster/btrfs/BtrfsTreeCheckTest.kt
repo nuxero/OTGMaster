@@ -75,6 +75,21 @@ class BtrfsTreeCheckTest {
     }
 
     @Test
+    fun aCopyAtTheWrongLevelIsPassedOverForTheOther() {
+        // Checksum, address, filesystem and generation all hold; only the level its parent
+        // (here the superblock) names does not. It used to be accepted, cached, and then
+        // refused, without the second copy being read.
+        mountReads(rewrite(image, copies[0]) { n -> n[LEVEL] = 1 })
+    }
+
+    @Test
+    fun twoCopiesAtTheWrongLevelAreAnError() {
+        val data = copies.fold(image) { d, at -> rewrite(d, at) { n -> n[LEVEL] = 1 } }
+        val e = assertThrows(IOException::class.java) { mountReads(data) }
+        assertTrue(e.message, e.message!!.contains("is level 1, not 0"))
+    }
+
+    @Test
     fun twoCopiesFromAnEarlierGenerationAreAnError() {
         val data = rewrite(rewrite(image, copies[0], ::stale), copies[1], ::stale)
         val e = assertThrows(IOException::class.java) { mountReads(data) }

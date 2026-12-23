@@ -3,6 +3,7 @@
 #include <jni.h>
 
 #include <climits>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -29,13 +30,40 @@ void throwTooLarge(JNIEnv* env, size_t limit) {
     throwIo(env, "zstd: the decompressed data is more than " + std::to_string(limit) + " bytes");
 }
 
+// No window limit: zstd's default, 2^27 bytes (ZSTD_WINDOWLOG_LIMIT_DEFAULT, which zstd.h
+// declares only under ZSTD_STATIC_LINKING_ONLY).
+constexpr int kDefaultWindowLog = 0;
+constexpr int kZstdDefaultWindowLogLimit = 27;
+
+// The largest window decompressAtMost accepts for [limit]: 2^17, Linux's Btrfs window
+// (ZSTD_BTRFS_MAX_WINDOWLOG in fs/btrfs/zstd.c), or the smallest power of two that holds
+// [limit] when that is larger, up to zstd's default. A frame never needs a window larger
+// than what it decodes to, and the kernel's own frames never declare more than 2^17.
+int windowLogFor(size_t limit) {
+    int log = 17;
+    while (log < kZstdDefaultWindowLogLimit && (static_cast<size_t>(1) << log) < limit) log++;
+    return log;
+}
+
 // A frame that does not state its size: decoded in pieces, frame after frame, to at most
 // [limit] bytes. Checked before each piece is kept, so the output never grows past it.
-jbyteArray decodeStream(JNIEnv* env, const std::vector<jbyte>& input, size_t limit) {
-    ZSTD_DCtx* stream = ZSTD_createDCtx();
+// [windowLog] > 0 caps the window the decoder allocates for (ZSTD_d_windowLogMax): the
+// buffer is sized from the frame's declared window, before any output is checked, so a
+// small frame declaring 128 MiB would otherwise cost 128 MiB however little it holds.
+// The decoder is freed on every path, a std::bad_alloc from the vectors included.
+jbyteArray decodeStream(JNIEnv* env, const std::vector<jbyte>& input, size_t limit, int windowLog) {
+    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> owner(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+    ZSTD_DCtx* stream = owner.get();
     if (stream == nullptr) {
         throwIo(env, "zstd: could not allocate a decoder");
         return nullptr;
+    }
+    if (windowLog > 0) {
+        size_t set = ZSTD_DCtx_setParameter(stream, ZSTD_d_windowLogMax, windowLog);
+        if (ZSTD_isError(set)) {
+            throwIo(env, std::string("zstd: ") + ZSTD_getErrorName(set));
+            return nullptr;
+        }
     }
     std::vector<char> output;
     std::vector<char> piece(ZSTD_DStreamOutSize());
@@ -46,12 +74,10 @@ jbyteArray decodeStream(JNIEnv* env, const std::vector<jbyte>& input, size_t lim
         last = ZSTD_decompressStream(stream, &out, &in);
         if (ZSTD_isError(last)) {
             std::string reason = ZSTD_getErrorName(last);
-            ZSTD_freeDCtx(stream);
             throwIo(env, "zstd: " + reason);
             return nullptr;
         }
         if (out.pos > limit - output.size()) {
-            ZSTD_freeDCtx(stream);
             throwTooLarge(env, limit);
             return nullptr;
         }
@@ -63,24 +89,21 @@ jbyteArray decodeStream(JNIEnv* env, const std::vector<jbyte>& input, size_t lim
         size_t before = last;
         last = ZSTD_decompressStream(stream, &out, &in);
         if (ZSTD_isError(last) || (out.pos == 0 && last == before)) {
-            ZSTD_freeDCtx(stream);
             throwIo(env, "zstd: the compressed data ends before its frame does");
             return nullptr;
         }
         if (out.pos > limit - output.size()) {
-            ZSTD_freeDCtx(stream);
             throwTooLarge(env, limit);
             return nullptr;
         }
         output.insert(output.end(), piece.data(), piece.data() + out.pos);
     }
-    ZSTD_freeDCtx(stream);
     return toArray(env, output.data(), output.size());
 }
 
 // [expected] >= 0: exactly that many bytes. Otherwise the frame's stated size, or decoded in
 // pieces when it states none, refused before allocating once it would pass [limit].
-jbyteArray decode(JNIEnv* env, jbyteArray src, jint offset, jint length, jint expected, size_t limit) {
+jbyteArray decode(JNIEnv* env, jbyteArray src, jint offset, jint length, jint expected, size_t limit, int windowLog) {
     std::vector<jbyte> input(static_cast<size_t>(length));
     env->GetByteArrayRegion(src, offset, length, input.data());
     if (env->ExceptionCheck()) return nullptr;
@@ -94,7 +117,7 @@ jbyteArray decode(JNIEnv* env, jbyteArray src, jint offset, jint length, jint ex
             throwIo(env, "zstd: not a zstd frame");
             return nullptr;
         }
-        if (stated == ZSTD_CONTENTSIZE_UNKNOWN) return decodeStream(env, input, limit);
+        if (stated == ZSTD_CONTENTSIZE_UNKNOWN) return decodeStream(env, input, limit, windowLog);
         if (stated > kArrayMax) {
             throwIo(env, "zstd: the frame states " + std::to_string(stated) + " bytes, too large for an array");
             return nullptr;
@@ -126,7 +149,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL
 Java_app_fayaz_otgmaster_backup_restic_ZstdNative_decompress(JNIEnv* env, jobject, jbyteArray src, jint offset,
                                                              jint length, jint expected) {
     try {
-        return decode(env, src, offset, length, expected, kArrayMax);
+        return decode(env, src, offset, length, expected, kArrayMax, kDefaultWindowLog);
     } catch (const std::bad_alloc&) {
         throwIo(env, "zstd: not enough memory to decompress");
         return nullptr;
@@ -141,7 +164,7 @@ Java_app_fayaz_otgmaster_backup_restic_ZstdNative_decompressAtMost(JNIEnv* env, 
         return nullptr;
     }
     try {
-        return decode(env, src, offset, length, -1, static_cast<size_t>(limit));
+        return decode(env, src, offset, length, -1, static_cast<size_t>(limit), windowLogFor(static_cast<size_t>(limit)));
     } catch (const std::bad_alloc&) {
         throwIo(env, "zstd: not enough memory to decompress");
         return nullptr;
