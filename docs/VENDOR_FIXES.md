@@ -489,6 +489,17 @@ So the drive is used in UAS mode, the way Android left it.
   only kills the URBs and the SCSI error handler then calls `uas_eh_host_reset_handler`,
   which resets the device; it sends no task management IUs. The tag count is read at each
   command, since a reset can allocate fewer streams.
+- **A failed reset ends the command (second review of PR #1):** `UasCommunication.resetDevice`
+  used to log a failed `USBDEVFS_RESET`, claim the interface again and return, so
+  `UasBlockDevice.resets` counted a reset that had not happened and the WRITE was sent again
+  while the old one could still be running. It now throws before the claim, and
+  `transferCommand` ends with `TransportGaveUp`, which `LibaumsRawBlockDevice.recover`
+  handles as a drive that stopped answering. Linux's `uas_eh_host_reset_handler` returns
+  FAILED in that case too, and a failed USB reset nearly always ends in a logical disconnect.
+- **A read after a reset is read again (second review of PR #1):** after a read that needed a
+  reset, `LibaumsRawBlockDevice.readBlocks` replayed the recent writes but returned the data
+  the retried READ had fetched before the replay, which can be the state the reset left. It
+  now reads the chunk again after the replay. This was so for Bulk-Only resets (V25) as well.
 - **Units (review of PR #1):** `UasBlockDevice.discoverLuns` finds the drive's units as
   Linux's SCSI scan does (`scsi_scan.c`): REPORT LUNS (new `ScsiReportLuns`) when LUN 0's
   INQUIRY reports SCSI-3 or later, and otherwise, or when that fails, an INQUIRY of each LUN
@@ -511,7 +522,8 @@ timeout and stall, BUSY, giving up, a medium error, a status for the wrong tag, 
 descriptor-format sense; and since the review of PR #1, a reset after a timeout (none during
 init, tags within the streams it leaves), a terminal status answered at once, a short
 recovered error asked again, LUN discovery by REPORT LUNS and one by one, a card reader with
-an empty first slot, and which UAS settings are usable.
+an empty first slot, and which UAS settings are usable Since its second review: a failed
+reset that gives up. `WriteReplayTest` covers the read that is read again after the replay.
 
 ## V31: an empty card-reader slot opened as a 2 TiB drive
 

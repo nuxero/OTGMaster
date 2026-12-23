@@ -144,6 +144,8 @@ class UasTest {
         val version: Int = 0,
         val reportLuns: Boolean = false,
     ) : UasTransport {
+        /** The next reset throws, as a failed USBDEVFS_RESET does. */
+        var resetFails = false
         val opcodes = mutableListOf<Int>()
         val luns = mutableListOf<Int>()
         val tags = mutableListOf<Int>()
@@ -253,6 +255,7 @@ class UasTest {
         override fun clearHalt(endpointAddress: Int) { cleared += endpointAddress }
 
         override fun resetDevice() {
+            if (resetFails) throw IOException("UAS: USBDEVFS_RESET failed, errno 19")
             resets++
             streamsAfterReset?.let { streams = it }
             unitAttentionOnce = true
@@ -327,6 +330,23 @@ class UasTest {
         assertEquals(1, drive.resets)
         assertEquals(1L, dev.resets)
         assertArrayEquals(out, drive.written[9L])
+    }
+
+    @Test
+    fun `a failed reset after a timeout gives up instead of sending the command again`() {
+        // The timed-out WRITE may still be in the drive; a retry on a new tag could let it
+        // land after the retried one.
+        val drive = FakeUasDrive()
+        val dev = opened(drive)
+        drive.faults += "timeout"
+        drive.resetFails = true
+        val before = drive.opcodes.size
+        try { dev.write(9, ByteBuffer.wrap(ByteArray(512) { 7 })); fail() } catch (e: TransportGaveUp) {
+            assertTrue(e.message!!, e.message!!.contains("device reset after a timeout failed"))
+        }
+        assertEquals("only the WRITE that timed out was sent", 1, drive.opcodes.size - before)
+        assertEquals(0L, dev.resets)
+        assertNull(drive.written[9L])
     }
 
     @Test

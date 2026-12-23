@@ -520,10 +520,24 @@ class LibaumsRawBlockDevice(
                     // while this thread waited.
                     checkOpen()
                     val t0 = System.nanoTime()
-                    val resetsBefore = resets()
+                    var resetsBefore = resets()
                     driver.read(startBlock + done, view)
+                    // A reset during the read can lose recent writes, and the READ libaums
+                    // retried after it returned what the drive held then. The replay puts the
+                    // writes back on the drive but not into [out], so the chunk is read again
+                    // after it. A reset during the replay or that read goes round again.
+                    var rounds = 0
+                    while (resets() != resetsBefore) {
+                        val replayed = recentWrites.isNotEmpty()
+                        replayRecentWrites("a read needed a reset")
+                        if (!replayed) break
+                        if (++rounds > MAX_REPLAY_ROUNDS) {
+                            throw java.io.IOException("the drive kept resetting while a read was repeated after the last writes were written again")
+                        }
+                        resetsBefore = resets()
+                        driver.read(startBlock + done, ByteBuffer.wrap(out, done * blockSize, chunk * blockSize))
+                    }
                     io.readNanos += System.nanoTime() - t0
-                    if (resets() != resetsBefore) replayRecentWrites("a read needed a reset")
                     if (transfersSinceRetry >= 0) transfersSinceRetry++
                     io.readCommands++
                     io.readBytes += chunk.toLong() * blockSize
