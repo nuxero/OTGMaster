@@ -873,9 +873,21 @@ object ContainerSessions : MountRegistry {
     fun detect(context: Context, uri: Uri, displayName: String): Detected {
         // The first 4 KiB, the start of sector 16 (byte 32,768), where an ISO image says CD001,
         // and on to 68 KiB, past the Btrfs superblock, for a disk image of one volume.
+        // Past the first 32,776 bytes the read is optional: they are all every other format
+        // needs, so a read error further on (a provider or a bad sector) keeps them, as if the
+        // file ended there, rather than leaving the file to be offered as VeraCrypt.
+        val needed = 32_768 + 8
         val first = context.contentResolver.openInputStream(uri)?.use { s ->
-            val b = ByteArray(maxOf(32_768 + 8, app.fayaz.otgmaster.partition.DiskImageLayout.HEAD_BYTES)); var n = 0
-            while (n < b.size) { val r = s.read(b, n, b.size - n); if (r < 0) break; n += r }
+            val b = ByteArray(maxOf(needed, app.fayaz.otgmaster.partition.DiskImageLayout.HEAD_BYTES)); var n = 0
+            while (n < b.size) {
+                val r = try { s.read(b, n, b.size - n) } catch (e: java.io.IOException) {
+                    if (n < needed) throw e
+                    CmLog.log("Could not read past byte $n of the file, looking for a Btrfs superblock: ${e.message}")
+                    -1
+                }
+                if (r < 0) break
+                n += r
+            }
             b.copyOf(n)
         } ?: ByteArray(0)
         val head = first.copyOf(minOf(first.size, 4096))

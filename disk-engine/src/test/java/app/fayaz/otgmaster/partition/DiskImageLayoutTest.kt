@@ -153,6 +153,49 @@ class DiskImageLayoutTest {
 
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
+    /** A 4 MiB image with an MBR of one partition at sector 2048, and "_BHRfS_M" where a whole-disk Btrfs has it. */
+    private fun mbrOverStaleBtrfs(): File {
+        val image = file(4L shl 20)
+        mbr(image, Triple(0x83, 2048L, 4096L))
+        RandomAccessFile(image, "rw").use { r -> r.seek(0x10000L + 0x40); r.write("_BHRfS_M".toByteArray()) }
+        return image
+    }
+
+    /**
+     * A disk once formatted whole as Btrfs, then partitioned by a tool that left the old
+     * superblock at 64 KiB, inside the gap before the first partition. The MBR is what holds,
+     * as in Linux's partition scan; the Btrfs signature alone took the image for one volume
+     * and hid its partitions (CodeRabbit on PR #1).
+     */
+    @Test
+    fun aStaleBtrfsSuperblockDoesNotHideAValidMbr() {
+        val l = layout(mbrOverStaleBtrfs())!!
+        assertEquals(Scheme.MBR, l.scheme)
+        assertEquals(listOf(2048L), l.slices.map { it.firstBlock })
+    }
+
+    /** [file]'s blocks, with every read touching [failingFrom] and on refused. */
+    private class FailingFrom(file: File, val failingFrom: Long) : RawBlockDevice {
+        private val inner = FileDevice(file)
+        override val blockSize = 512
+        override val blockCount = inner.blockCount
+        override fun readBlocks(startBlock: Long, blockCount: Int): ByteArray {
+            if (startBlock + blockCount > failingFrom) throw IOException("unreadable sector")
+            return inner.readBlocks(startBlock, blockCount)
+        }
+        override fun writeBlocks(startBlock: Long, data: ByteArray) = throw IOException("read-only")
+        override fun close() = inner.close()
+    }
+
+    @Test
+    fun anMbrImageWhoseSectorsPast8KiBFailStillListsItsPartitions() {
+        // The layout needed 8 KiB before Btrfs, and read 68 KiB at once after it.
+        val image = file(4L shl 20)
+        mbr(image, Triple(0x83, 2048L, 4096L))
+        val l = FailingFrom(image, failingFrom = 16).use { DiskImageLayout.read(it) }!!
+        assertEquals(Scheme.MBR, l.scheme)
+    }
+
     @Test
     fun closingOneSliceLeavesItsSiblingReadable() {
         val (image, _, _) = twoPartitionMbr()

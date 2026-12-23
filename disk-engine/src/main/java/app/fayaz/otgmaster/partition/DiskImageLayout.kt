@@ -47,6 +47,9 @@ object DiskImageLayout {
      */
     const val HEAD_BYTES = FilesystemDetector.HEAD_BYTES
 
+    /** What [read] needs for a partition table: a GPT behind 4096-byte sectors. */
+    private const val TABLE_BYTES = 8192
+
     private const val BITLOCKER_OEM = "-FVE-FS-"
     private val LUKS_MAGIC = byteArrayOf(0x4C, 0x55, 0x4B, 0x53, 0xBA.toByte(), 0xBE.toByte())
     private val EXTENDED = setOf(0x05, 0x0F, 0x85)
@@ -60,15 +63,28 @@ object DiskImageLayout {
     fun looksLikeDiskImage(head: ByteArray): Boolean =
         gptAt(head, 512) || gptAt(head, 4096) || startsWithVolume(head) || mbrEntries(head) != null
 
-    /** The layout of [disk], whose blocks are 512 bytes; null when it is not a disk image. */
+    /**
+     * The layout of [disk], whose blocks are 512 bytes; null when it is not a disk image.
+     *
+     * The first 8 KiB decide, as before Btrfs: a GPT, a volume at byte 0, or an MBR. Only when
+     * they name none of these is the Btrfs superblock at 64 KiB read too, through
+     * FilesystemDetector.readHead, whose second read is optional. So a Btrfs superblock left
+     * over from an earlier whole-disk format cannot take the place of a valid MBR (Linux's
+     * partition scan does not look at filesystem signatures either), and a read error past
+     * 8 KiB does not stop a GPT or MBR image from opening.
+     */
     fun read(disk: RawBlockDevice): Layout? {
         require(disk.blockSize == 512) { "a disk image is read in 512-byte blocks" }
-        val head = disk.readBlocks(0, minOf(HEAD_BYTES / 512L, disk.blockCount).toInt())
+        val head = disk.readBlocks(0, minOf(TABLE_BYTES / 512L, disk.blockCount).toInt())
+        val whole = { Layout(Scheme.WHOLE, listOf(Slice(1, "Whole image", 0, disk.blockCount))) }
+        val entries = mbrEntries(head)
         val raw = when {
             gptAt(head, 512) -> Layout(Scheme.GPT, gpt(disk, 1))
             gptAt(head, 4096) -> Layout(Scheme.GPT, gpt(disk, 8))
-            startsWithVolume(head) -> Layout(Scheme.WHOLE, listOf(Slice(1, "Whole image", 0, disk.blockCount)))
-            else -> mbrEntries(head)?.let { Layout(Scheme.MBR, mbr(it, disk.blockCount)) } ?: return null
+            startsWithVolume(head) -> whole()
+            entries != null -> Layout(Scheme.MBR, mbr(entries, disk.blockCount))
+            startsWithVolume(FilesystemDetector.readHead(disk, 0)) -> whole()
+            else -> return null
         }
         return raw.copy(slices = withOverlaps(raw.slices).map { if (it.problem != null) it else classify(disk, it) })
     }
