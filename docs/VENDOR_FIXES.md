@@ -127,6 +127,14 @@ blobs. Called from `zstd/ZstdNative.cpp` (not from upstream) through `ZstdNative
 |---|---|---|
 | — | none | — |
 
+The vendored files are unchanged. The bridge, `ZstdNative.cpp`, which is the project's own
+code: `decompressAtMost` (Btrfs) sets `ZSTD_d_windowLogMax` to 17, Linux's Btrfs window
+(`ZSTD_BTRFS_MAX_WINDOWLOG`), or the power of two holding its limit if larger, so a frame
+that does not state its size cannot make the streaming decoder allocate a window of up to
+128 MiB for an extent of at most 128 KiB. `decompress` (restic) keeps zstd's default. The
+streaming decoder's context is held in a `std::unique_ptr`, so a `std::bad_alloc` does not
+leak it.
+
 ---
 
 # `disk-engine/src/main/cpp/argon2/`

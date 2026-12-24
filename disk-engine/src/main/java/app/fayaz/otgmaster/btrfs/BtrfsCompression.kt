@@ -60,7 +60,9 @@ internal object BtrfsCompression {
      */
     private fun zstd(src: ByteArray, offset: Int, length: Int, size: Int): ByteArray {
         val frame = zstdFrameLength(src, offset, length)
-        val plain = ZstdNative.decompress(src, offset, frame, -1)
+        // At most [size]: the decoder would otherwise allocate whatever the frame states.
+        // Shorter is accepted and zero-filled, as Linux does.
+        val plain = ZstdNative.decompressAtMost(src, offset, frame, size)
         if (plain.size > size) throw IOException("Btrfs zstd extent holds ${plain.size} bytes, more than its $size")
         return if (plain.size == size) plain else plain.copyOf(size)
     }
