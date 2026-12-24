@@ -24,6 +24,11 @@ object UasIu {
      * A Command IU for [command]. The CDB is the one the Bulk-Only wrapper would send:
      * CommandBlockWrapper.serialize writes the 15-byte CBW header and then the CDB, so
      * every existing SCSI command class is reused as it is.
+     *
+     * [lun] is the first level of the LUN field, its bytes 0 and 1, as REPORT LUNS listed it:
+     * 0 to 255 for peripheral addressing, 0x4000 and up for flat. Sent as it came, as Linux's
+     * uas.c does (int_to_scsilun), since a flat LUN 1 and a peripheral LUN 1 are different
+     * units to a drive that uses both forms.
      */
     fun command(tag: Int, lun: Int, command: CommandBlockWrapper): ByteArray {
         val cbw = ByteBuffer.allocate(31)
@@ -31,14 +36,15 @@ object UasIu {
         val cdbLength = command.bCbwcbLength.toInt()
         require(cdbLength in 6..16) { "CDB length $cdbLength" }
         require(tag in 1..0xFFFF) { "tag $tag" }
-        require(lun in 0..255) { "LUN $lun" }
+        require(lun in 0..0xFFFF) { "LUN $lun" }
         val iu = ByteArray(COMMAND_IU_LENGTH)
         iu[0] = COMMAND.toByte()
         iu[2] = (tag shr 8).toByte()
         iu[3] = tag.toByte()
         iu[4] = 0                                  // task attribute: SIMPLE
         iu[6] = 0                                  // no additional CDB bytes
-        iu[9] = lun.toByte()                       // single-level LUN, peripheral addressing
+        iu[8] = (lun shr 8).toByte()               // single-level LUN: addressing method and bus,
+        iu[9] = lun.toByte()                       // then the unit
         System.arraycopy(cbw.array(), 15, iu, 16, cdbLength)
         return iu
     }

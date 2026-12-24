@@ -472,15 +472,76 @@ So the drive is used in UAS mode, the way Android left it.
 - **Diagnostics:** a UAS timeout says how each of the three URBs ended, so the log tells a
   drive that never took the Command IU from one that took it and never answered.
 
+- **A status that ends the command (review of PR #1):** a READ that fails with CHECK
+  CONDITION gets a Sense IU and no data. `uas.c` waited for all three URBs, so it timed out,
+  threw the sense data away, and the command was retried for 30 s before "reattach device".
+  It now stops waiting when the reaped status URB holds a Sense IU whose status is not GOOD,
+  or a Response IU, cancels the data URB and reports the drive's status, as Linux's
+  `uas_stat_cmplt` does ("cancel data transfers on error"). `UasBlockDevice` then accepts
+  NO SENSE or RECOVERED ERROR only when the whole data phase moved, as for GOOD; a short one
+  is asked again.
+- **A timeout resets the drive (review of PR #1):** discarding the URBs leaves the command
+  running in the drive. A WRITE could land after a newer one to the same blocks, or a READ's
+  data arrive on the stream a later command with the same tag waits on. After `init`, a
+  timeout now resets the drive (`USBDEVFS_RESET`, then the claim, setting and streams again)
+  before the retry, and `UasBlockDevice.resets` counts it, so `LibaumsRawBlockDevice` replays
+  its recent writes as after a Bulk-Only reset. Linux does the same: `uas_eh_abort_handler`
+  only kills the URBs and the SCSI error handler then calls `uas_eh_host_reset_handler`,
+  which resets the device; it sends no task management IUs. The tag count is read at each
+  command, since a reset can allocate fewer streams.
+- **A failed reset ends the command (second review of PR #1):** `UasCommunication.resetDevice`
+  used to log a failed `USBDEVFS_RESET`, claim the interface again and return, so
+  `UasBlockDevice.resets` counted a reset that had not happened and the WRITE was sent again
+  while the old one could still be running. It now throws before the claim, and
+  `transferCommand` ends with `TransportGaveUp`, which `LibaumsRawBlockDevice.recover`
+  handles as a drive that stopped answering. Linux's `uas_eh_host_reset_handler` returns
+  FAILED in that case too, and a failed USB reset nearly always ends in a logical disconnect.
+- **A read after a reset is read again (second review of PR #1):** after a read that needed a
+  reset, `LibaumsRawBlockDevice.readBlocks` replayed the recent writes but returned the data
+  the retried READ had fetched before the replay, which can be the state the reset left. It
+  now reads the chunk again after the replay. This was so for Bulk-Only resets (V25) as well.
+- **Units (review of PR #1):** `UasBlockDevice.discoverLuns` finds the drive's units as
+  Linux's SCSI scan does (`scsi_scan.c`): REPORT LUNS (new `ScsiReportLuns`) when LUN 0's
+  INQUIRY reports SCSI-3 or later, and otherwise, or when that fails, an INQUIRY of each LUN
+  up to 8 until one does not answer or reports peripheral qualifier 3. The opener passes them
+  to `pickLun`, so a two-slot reader with an empty first slot opens its second over UAS too,
+  as long as LUN 0 answers INQUIRY: if it does not, discovery returns LUN 0 alone.
+- **Discovery timeouts (second review of PR #1):** a command that times out ends discovery
+  with what was found so far, and the drive is not reset. It used to go on probing, on the
+  tag the timed-out command had used, since every temporary `UasBlockDevice` started its
+  tags at 1, and reset the drive afterwards. A reset on Android hands the drive back to the
+  uas driver, which binds again during it (usbfs has no reset hooks), and claiming it straight
+  back is the #304 race that `init` avoids resets for. The tags now belong to the connection
+  (`UasTransport.lastTag`), so the next command never takes the timed-out one's tag. With
+  fewer than two streams the tag cannot change, and the drive is then still reset. Linux
+  resets here and then tries LUN 1 (Linux owns the device); this stops one step earlier. A
+  drive that hangs on REPORT LUNS (Linux's `NO_REPORT_LUNS` quirk, Seagate 0bc2:331a)
+  opens as one unit.
+- **LUN addressing (second review of PR #1):** `ScsiReportLuns.parse` returns the first two
+  bytes of each LUN, the addressing method included, and `UasIu.command` sends them as they
+  came, as Linux does (`scsilun_to_int`, `int_to_scsilun`). A flat LUN 1 (`40 01`) used to
+  be sent as peripheral LUN 1 (`00 01`), which can be another unit or none.
+- **Usable UAS only (review of PR #1):** the opener treats a UAS setting as one only when it
+  has all four pipes and streams (`UasDescriptors.usable`). Linux's `uas` binds below
+  SuperSpeed too (`uas_use_uas_driver` asks for host streams only at SuperSpeed), so such a
+  drive went UAS-first, failed for want of streams, and had no Bulk-Only; and a drive with an
+  unusable UAS setting no longer gets the 2-attempt Bulk-Only budget.
+
 Not implemented: UAS below SuperSpeed, which has no streams and uses Read Ready and Write
-Ready IUs instead; such a drive keeps the Bulk-Only error. Also not implemented: task
+Ready IUs instead; such a drive is opened over Bulk-Only. Also not implemented: task
 management (ABORT TASK, LOGICAL UNIT RESET) and more than one command at a time.
 
 `UasTest` covers parsing the XS1000's descriptor layout and a drive below SuperSpeed, the
 Command IU and Sense IU formats, and `UasBlockDevice` against a fake drive: init through
 a unit attention, reads and writes, a read into an array slice, tag rotation, a retried
 timeout and stall, BUSY, giving up, a medium error, a status for the wrong tag, and
-descriptor-format sense.
+descriptor-format sense; and since the review of PR #1, a reset after a timeout (none during
+init, tags within the streams it leaves), a terminal status answered at once, a short
+recovered error asked again, LUN discovery by REPORT LUNS and one by one, a card reader with
+an empty first slot, and which UAS settings are usable. Since its second review: a failed
+reset that gives up, a REPORT LUNS timeout that ends discovery without a reset (and with one
+on a single stream) and the tag after it, and flat LUNs from REPORT LUNS to the Command IU.
+`WriteReplayTest` covers the read that is read again after the replay.
 
 ## V31: an empty card-reader slot opened as a 2 TiB drive
 

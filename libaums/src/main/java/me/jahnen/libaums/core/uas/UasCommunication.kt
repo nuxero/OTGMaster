@@ -38,6 +38,8 @@ class UasCommunication(
     override var streams: Int = 0
         private set
 
+    override var lastTag: Int = 0
+
     override val inEndpoint: UsbEndpoint = endpoint(pipes.dataIn)
     override val outEndpoint: UsbEndpoint = endpoint(pipes.dataOut)
 
@@ -134,10 +136,16 @@ class UasCommunication(
      * USBDEVFS_RESET, then the claim, the setting and the streams again. Android's uas
      * driver binds the interface again during the reset (usbfs has no reset hooks) and
      * talks UAS to the drive, which leaves it in the mode this class uses.
+     *
+     * A failed USBDEVFS_RESET throws, before the claim: the reset did not end the command
+     * that timed out, so nothing may be sent as if it had. The USB core disconnects a
+     * device whose reset failed in nearly every case (usb_reset_and_verify_device ends in
+     * hub_port_logical_disconnect), so the connection is not worth setting up again.
      */
     override fun resetDevice() {
         val r = UasNative.resetDevice(fd())
         UsbDiagnostics.report("libaums: UAS port reset: USBDEVFS_RESET " + if (r == 0) "ok" else "failed, errno ${-r}")
+        if (r < 0) throw IOException("UAS: USBDEVFS_RESET failed, errno ${-r}")
         setUp()
     }
 
