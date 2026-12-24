@@ -11,11 +11,8 @@ sealed class DetectedFilesystem(val displayName: String) {
 object FilesystemDetector {
 
     fun detect(device: RawBlockDevice): DetectedFilesystem {
-        // minOf on Long first: blockCount.toInt() wraps negative above 2^31 blocks (1 TiB
-        // of 512-byte sectors), the read then threw, and every such volume showed as Unknown.
-        val count = minOf(4L, device.blockCount).toInt()
         val data = try {
-            device.readBlocks(0L, count)
+            readHead(device, 0L)
         } catch (e: Exception) {
             app.fayaz.otgmaster.core.EngineLog.logFailure("detect", "Could not read the start of the volume to find its filesystem", e)
             return DetectedFilesystem.Unknown
@@ -37,6 +34,54 @@ object FilesystemDetector {
     }
 
     fun isAllZero(data: ByteArray): Boolean = data.all { it == 0.toByte() }
+
+    /**
+     * Bytes [detectFromBytes] needs to see every signature it knows: the Btrfs superblock is
+     * at 64 KiB, past everything else, which sits in the first 2 KiB.
+     */
+    const val HEAD_BYTES = 0x10000 + 4096
+
+    /**
+     * What [detectFromBytes] needs of the volume at [startBlock] of [device]. Every caller of
+     * [detectFromBytes] reads through this, so a signature added further in is seen by all of
+     * them. It was four sectors before Btrfs, which left a Btrfs volume Unknown (its first
+     * 64 KiB are zeros) and offered it for unlocking as VeraCrypt.
+     *
+     * Still four blocks, read as before, when they name a filesystem. Only when they name none
+     * is the Btrfs superblock read too, and the result is then [HEAD_BYTES] long, zeros between
+     * the two reads. So a probe of any other filesystem costs the same I/O as before.
+     *
+     * [blockCount] is the volume's length when known (null: to the end of [device]). The
+     * second read stays inside it: on a partition smaller than 68 KiB the Btrfs offset lies in
+     * whatever follows, and a Btrfs signature there classified the partition as plain Btrfs.
+     * The second read is optional: if it fails, the four blocks are returned as they were
+     * before Btrfs, so a LUKS, BitLocker or VeraCrypt header the first read holds still
+     * classifies as that container rather than Unknown.
+     */
+    fun readHead(device: RawBlockDevice, startBlock: Long, blockCount: Long? = null): ByteArray {
+        // minOf on Long first: blockCount.toInt() wraps negative above 2^31 blocks (1 TiB
+        // of 512-byte sectors), the read then threw, and every such volume showed as Unknown.
+        val toEnd = device.blockCount - startBlock
+        val available = if (blockCount == null) toEnd else minOf(blockCount, toEnd)
+        if (available <= 0) return ByteArray(0)
+        val first = device.readBlocks(startBlock, minOf(4L, available).toInt())
+        val bs = device.blockSize
+        val superStart = BTRFS_SUPER / bs
+        val superBlocks = (BTRFS_SUPER + 4096 + bs - 1) / bs - superStart
+        if (detectFromBytes(first) !is DetectedFilesystem.Unknown || superStart + superBlocks > available) return first
+        val head = first.copyOf(HEAD_BYTES)
+        val sb = try {
+            device.readBlocks(startBlock + superStart, superBlocks.toInt())
+        } catch (e: Exception) {
+            app.fayaz.otgmaster.core.EngineLog.logFailure("detect", "Could not read the Btrfs superblock at 64 KiB", e)
+            return first
+        }
+        System.arraycopy(sb, 0, head, (superStart * bs).toInt(), minOf(sb.size, HEAD_BYTES - (superStart * bs).toInt()))
+        return head
+    }
+
+    /** Where the Btrfs superblock starts, which is past everything else this detects. */
+    private const val BTRFS_SUPER = 0x10000L
 
     const val EMPTY_CHECK_BYTES = 64 * 1024
 
@@ -108,6 +153,13 @@ object FilesystemDetector {
             (data[1027].toInt() and 0xFF) == 0xF2) {
             return DetectedFilesystem.Unsupported("F2FS",
                 "F2FS (Flash-Friendly File System) is not supported. Please reformat as FAT32 or exFAT.")
+        }
+
+        // Btrfs: "_BHRfS_M" in the superblock at 64 KiB. Read-only (btrfs/BtrfsFileSystem).
+        // Checked last: a volume formatted over an old Btrfs one can keep that superblock, and
+        // the newer filesystem's signature, in the first 2 KiB, is the one that holds.
+        if (app.fayaz.otgmaster.btrfs.BtrfsFileSystem.hasSignature(data)) {
+            return DetectedFilesystem.Supported("Btrfs")
         }
 
         return DetectedFilesystem.Unknown
