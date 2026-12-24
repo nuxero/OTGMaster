@@ -403,6 +403,18 @@ Vendored fork of [magnusja/libaums](https://github.com/magnusja/libaums).
 | `FAT` | V29: `getChain` stops at a cluster the chain has already named, so a looping chain ends instead of growing until the process runs out of memory. `Fat32CorruptChainTest` | see below |
 | `FAT`, `Fat32FileSystem` | V30: free space when FSInfo holds no usable free cluster count (0xFFFFFFFF, "unknown", or a count past the volume): counted from FAT[0] once, kept in step by `alloc` and `free`, never written back. Upstream showed -1 cluster (0 B free) or terabytes. `Fat32FreeSpaceTest`, all three fail on the old code | see below |
 | `ScsiInquiryResponse`, `ScsiBlockDevice` | V31: the removable-medium bit is read correctly (upstream compared the signed byte with 0x80, so every unit read as fixed), and a removable unit that says its last block is 0xFFFFFFFF to both READ CAPACITY commands is taken as an empty card slot (`MediaNotInserted`). `LargeDiskScsiTest`, the empty-slot case fails on the old code | see below |
+| the SCSI commands | V32: INQUIRY, TEST UNIT READY, READ CAPACITY(10) and REQUEST SENSE have a `toString`, and `CommandBlockWrapper` has a default one that gives the opcode | see below |
+
+## V32: logs named a failed SCSI command "S3.c@1078802"
+
+`ScsiBlockDevice` names the command in the "Report issue" log ("libaums: ... gave up
+after ...") and in some exception messages, using its `toString`. The command classes had
+none, so `Object.toString` gave the class name, and
+R8 renames classes in the release build: reports #304, #289 and #284 said
+"S3.c@1078802 gave up". INQUIRY, TEST UNIT READY, READ CAPACITY(10) and REQUEST SENSE now
+return their own name (with the allocation length where they have one), and
+`CommandBlockWrapper` gives "SCSI command 0x.." with the opcode for any other command,
+since the opcode survives R8.
 
 ## V31: an empty card-reader slot opened as a 2 TiB drive
 
