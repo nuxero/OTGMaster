@@ -123,11 +123,15 @@ internal class BtrfsVolume private constructor(
     // ---- Trees --------------------------------------------------------------------------
 
     /**
-     * The node at [logical], checked, which its parent says is from [generation]; from its second
-     * copy, as Linux does, when the first fails a check or cannot be read.
+     * The node at [logical], checked, which its parent says is from [generation] and at [level]
+     * (-1: any); from its second copy, as Linux does, when the first fails a check or cannot be
+     * read. The level is one of those checks, as in Linux's btrfs_tree_parent_check, so a DUP
+     * copy at the wrong level is passed over for the other; a cached node is held to it too.
      */
-    fun node(logical: Long, generation: Long): ByteArray {
-        nodes[logical]?.let { if (BtrfsBytes.u64(it, GENERATION) == generation) return it }
+    fun node(logical: Long, generation: Long, level: Int = -1): ByteArray {
+        nodes[logical]?.let {
+            if (BtrfsBytes.u64(it, GENERATION) == generation && (level < 0 || BtrfsBytes.u8(it, LEVEL) == level)) return it
+        }
         val size = superblock.nodeSize
         var problem = ""
         var readError: IOException? = null
@@ -144,6 +148,8 @@ internal class BtrfsVolume private constructor(
                 !n.copyOfRange(0x20, 0x30).contentEquals(superblock.metadataUuid) -> "the tree node at $logical belongs to another filesystem"
                 BtrfsBytes.u64(n, GENERATION) != generation ->
                     "the tree node at $logical is from generation ${BtrfsBytes.u64(n, GENERATION)}, not $generation"
+                level >= 0 && BtrfsBytes.u8(n, LEVEL) != level ->
+                    "the tree node at $logical is level ${BtrfsBytes.u8(n, LEVEL)}, not $level"
                 else -> { nodes[logical] = n; return n }
             }
         }
@@ -153,15 +159,13 @@ internal class BtrfsVolume private constructor(
     }
 
     /**
-     * [n], the node at [at], is the [expected] level (-1: any), and has not been met before in
-     * this walk. In one tree every node has one parent; a node met twice is a loop or a crafted
-     * image whose repeated pointers would make a walk take exponential time.
+     * [at] has not been met before in this walk, checked before its node is read. In one tree
+     * every node has one parent; a node met twice is a loop or a crafted image whose repeated
+     * pointers would make a walk take exponential time. The node's level is checked by [node],
+     * with the other replica checks.
      */
-    private fun checkNode(n: ByteArray, at: Long, expected: Int, seen: MutableSet<Long>): Int {
+    private fun firstVisit(at: Long, seen: MutableSet<Long>) {
         if (!seen.add(at)) throw damaged("the tree node at $at is referenced twice in one tree")
-        val level = BtrfsBytes.u8(n, 0x64)
-        if (expected >= 0 && level != expected) throw damaged("the tree node at $at is level $level, not $expected")
-        return level
     }
 
     /**
@@ -175,9 +179,10 @@ internal class BtrfsVolume private constructor(
     private fun walkNode(at: Long, generation: Long, expectedLevel: Int, from: BtrfsKey, visit: (Item) -> Boolean,
                          depth: Int, seen: MutableSet<Long>): Boolean {
         if (depth > MAX_LEVEL) throw damaged("a tree is deeper than $MAX_LEVEL levels")
-        val n = node(at, generation)
+        firstVisit(at, seen)
+        val n = node(at, generation, expectedLevel)
         val count = BtrfsBytes.u32(n, 0x60).toInt()
-        val level = checkNode(n, at, expectedLevel, seen)
+        val level = BtrfsBytes.u8(n, LEVEL)
         if (level == 0) {
             if (count < 0 || HEADER_SIZE + count.toLong() * LEAF_ITEM_SIZE > n.size) throw damaged("a leaf at $at claims $count items")
             var i = firstAtLeast(count, from) { BtrfsKey.read(n, HEADER_SIZE + it * LEAF_ITEM_SIZE) }
@@ -234,9 +239,10 @@ internal class BtrfsVolume private constructor(
     private fun floorNode(at: Long, generation: Long, expectedLevel: Int, key: BtrfsKey, depth: Int,
                           seen: MutableSet<Long>): Item? {
         if (depth > MAX_LEVEL) throw damaged("a tree is deeper than $MAX_LEVEL levels")
-        val n = node(at, generation)
+        firstVisit(at, seen)
+        val n = node(at, generation, expectedLevel)
         val count = BtrfsBytes.u32(n, 0x60).toInt()
-        val level = checkNode(n, at, expectedLevel, seen)
+        val level = BtrfsBytes.u8(n, LEVEL)
         val leaf = level == 0
         val stride = if (leaf) LEAF_ITEM_SIZE else KEY_PTR_SIZE
         if (count < 0 || HEADER_SIZE + count.toLong() * stride > n.size) throw damaged("a tree node at $at claims $count entries")
@@ -321,6 +327,7 @@ internal class BtrfsVolume private constructor(
 
         private const val HEADER_SIZE = 0x65
         private const val GENERATION = 0x50   // in a node's header
+        private const val LEVEL = 0x64
         private const val LEAF_ITEM_SIZE = 25
         private const val KEY_PTR_SIZE = 33
         private const val CHUNK_ITEM_SIZE = 48
