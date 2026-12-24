@@ -54,6 +54,27 @@ class BtrfsZstdLimitTest {
         assertArrayEquals(ByteArray(100) { FILL } + ByteArray(4096 - 100), plain)
     }
 
+    /**
+     * A frame that does not state its size is decoded in pieces, with a window buffer sized from
+     * the window it declares. A 4 KiB frame declaring 128 MiB made the decoder allocate 128 MiB
+     * for an extent of at most 128 KiB (CodeRabbit on PR #1). Linux's Btrfs never writes a
+     * window above 2^17.
+     */
+    @Test
+    fun aFrameDeclaringAWindowFarPastTheLimitIsRefused() {
+        val frame = rleFrame(blocks = 1, statedSize = false, blockSize = 4096, windowLog = 27)
+        assertRefused { ZstdNative.decompressAtMost(frame, 0, frame.size, BLOCK) }
+        assertRefused { BtrfsCompression.decompress(BtrfsCompression.ZSTD, frame, 0, frame.size, 4096, 4096) }
+        // Restic's call keeps zstd's default limit, which a 2^27 window is within.
+        assertEquals(4096, ZstdNative.decompress(frame, 0, frame.size, -1).size)
+    }
+
+    @Test
+    fun theKernelsWindowIsAcceptedForAnyLimit() {
+        val frame = rleFrame(blocks = 1, statedSize = false, blockSize = 4096, windowLog = 17)
+        assertEquals(4096, ZstdNative.decompressAtMost(frame, 0, frame.size, 4096).size)
+    }
+
     @Test
     fun theUnboundedCallResticUsesStillDecodes() {
         val frame = rleFrame(blocks = 2, statedSize = false)
@@ -73,14 +94,17 @@ class BtrfsZstdLimitTest {
         private const val BLOCK = 128 * 1024
         private const val FILL: Byte = 0x61
 
-        /** A zstd frame of [blocks] RLE blocks of [blockSize] bytes each, with or without its size stated. */
-        fun rleFrame(blocks: Int, statedSize: Boolean, blockSize: Int = BLOCK): ByteArray {
+        /**
+         * A zstd frame of [blocks] RLE blocks of [blockSize] bytes each, with or without its size
+         * stated, declaring a window of 2^[windowLog] bytes.
+         */
+        fun rleFrame(blocks: Int, statedSize: Boolean, blockSize: Int = BLOCK, windowLog: Int = 17): ByteArray {
             val out = ByteArrayOutputStream()
             out.write(byteArrayOf(0x28, 0xB5.toByte(), 0x2F, 0xFD.toByte()))   // magic, little-endian
             // Frame header descriptor: a 4-byte content size or none; not single-segment, so a
-            // window descriptor follows: 2^(10 + 7) = 128 KiB.
+            // window descriptor follows: 2^(10 + exponent), 128 KiB by default.
             out.write(if (statedSize) 0x80 else 0x00)
-            out.write(0x38)
+            out.write((windowLog - 10) shl 3)
             if (statedSize) {
                 val total = blocks.toLong() * blockSize
                 for (i in 0 until 4) out.write(((total ushr (8 * i)) and 0xFF).toInt())

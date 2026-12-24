@@ -29,6 +29,11 @@ object ZstdNative {
      * bytes before allocating for it, whether the frame states its size or not: for a caller
      * that knows only an upper bound. Btrfs's limit on an extent's size does not bind what its
      * zstd frame says, and a frame of a few KiB can state, or expand to, gigabytes.
+     *
+     * The window the decoder allocates for is capped too, at 128 KiB (Linux's Btrfs window) or
+     * the power of two that holds [limit] if larger: a frame that does not state its size is
+     * decoded in pieces, with a buffer sized from the window the frame declares, up to 128 MiB,
+     * before any output is checked. A frame declaring a larger window is refused.
      */
     @JvmStatic
     @Throws(IOException::class)
