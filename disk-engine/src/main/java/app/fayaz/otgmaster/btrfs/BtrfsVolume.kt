@@ -7,8 +7,10 @@ import java.util.TreeMap
 /**
  * The structure of a single-device Btrfs volume, read-only: the superblock, the map from the
  * logical addresses every tree uses to bytes on the device (the chunk tree), and walks over any
- * tree's items in key order. Every tree node's checksum, address and filesystem ID are checked
- * as it is read, so a wrong mapping or a damaged node is an error rather than wrong data.
+ * tree's items in key order. Every tree node's checksum, address, filesystem ID, and the
+ * generation and level its parent names, are checked as it is read, so a wrong mapping, a
+ * damaged node or one left from an earlier transaction is an error rather than wrong data;
+ * a walk that meets a node twice is refused.
  *
  * Not thread-safe: [BtrfsFileSystem] serialises every call.
  */
@@ -26,6 +28,14 @@ internal class BtrfsVolume private constructor(
 
     /** One item a walk visits: its key, and [size] bytes of [leaf] at [offset]. */
     class Item(val key: BtrfsKey, val leaf: ByteArray, val offset: Int, val size: Int)
+
+    /**
+     * A tree's root node at [bytenr], with the [generation] and [level] whatever points to it
+     * (the superblock, or a root item) says it has. A node is only accepted at the generation
+     * its parent names, as Linux's parent transid check does: a copy left from an earlier
+     * transaction can still pass its checksum, address and filesystem ID.
+     */
+    class Tree(val bytenr: Long, val generation: Long, val level: Int)
 
     // ---- Addresses ----------------------------------------------------------------------
 
@@ -112,36 +122,67 @@ internal class BtrfsVolume private constructor(
 
     // ---- Trees --------------------------------------------------------------------------
 
-    /** The node at [logical], checked; from its second copy, as Linux does, when the first fails. */
-    fun node(logical: Long): ByteArray {
-        nodes[logical]?.let { return it }
+    /**
+     * The node at [logical], checked, which its parent says is from [generation] and at [level]
+     * (-1: any); from its second copy, as Linux does, when the first fails a check or cannot be
+     * read. The level is one of those checks, as in Linux's btrfs_tree_parent_check, so a DUP
+     * copy at the wrong level is passed over for the other; a cached node is held to it too.
+     */
+    fun node(logical: Long, generation: Long, level: Int = -1): ByteArray {
+        nodes[logical]?.let {
+            if (BtrfsBytes.u64(it, GENERATION) == generation && (level < 0 || BtrfsBytes.u8(it, LEVEL) == level)) return it
+        }
         val size = superblock.nodeSize
         var problem = ""
+        var readError: IOException? = null
         for (physical in copies(logical, size)) {
-            val n = if (physical < 0) read(logical, size) else ByteArray(size).also { readPhysical(physical, it, 0, size) }
+            val n = if (physical < 0) read(logical, size) else try {
+                ByteArray(size).also { readPhysical(physical, it, 0, size) }
+            } catch (e: IOException) {
+                readError = e   // a bad sector under one DUP copy: the other may still read
+                continue
+            }
             problem = when {
                 !superblock.checksum.matches(n) -> "the tree node at $logical fails its checksum"
                 BtrfsBytes.u64(n, 0x30) != logical -> "the tree node at $logical says it is at ${BtrfsBytes.u64(n, 0x30)}"
                 !n.copyOfRange(0x20, 0x30).contentEquals(superblock.metadataUuid) -> "the tree node at $logical belongs to another filesystem"
+                BtrfsBytes.u64(n, GENERATION) != generation ->
+                    "the tree node at $logical is from generation ${BtrfsBytes.u64(n, GENERATION)}, not $generation"
+                level >= 0 && BtrfsBytes.u8(n, LEVEL) != level ->
+                    "the tree node at $logical is level ${BtrfsBytes.u8(n, LEVEL)}, not $level"
                 else -> { nodes[logical] = n; return n }
             }
         }
-        throw damaged(problem)
+        // No copy read: the device's own error. Some copy read but failed a check: damage.
+        if (problem.isEmpty()) throw readError ?: damaged("the tree node at $logical has no copy")
+        throw IOException("Btrfs volume is damaged: $problem", readError)
+    }
+
+    /**
+     * [at] has not been met before in this walk, checked before its node is read. In one tree
+     * every node has one parent; a node met twice is a loop or a crafted image whose repeated
+     * pointers would make a walk take exponential time. The node's level is checked by [node],
+     * with the other replica checks.
+     */
+    private fun firstVisit(at: Long, seen: MutableSet<Long>) {
+        if (!seen.add(at)) throw damaged("the tree node at $at is referenced twice in one tree")
     }
 
     /**
      * Visits the items of the tree rooted at [root] from the first whose key is at least [from],
      * in key order, while [visit] returns true.
      */
-    fun walk(root: Long, from: BtrfsKey, visit: (Item) -> Boolean) {
-        walkNode(root, from, visit, 0)
+    fun walk(root: Tree, from: BtrfsKey, visit: (Item) -> Boolean) {
+        walkNode(root.bytenr, root.generation, root.level, from, visit, 0, HashSet())
     }
 
-    private fun walkNode(at: Long, from: BtrfsKey, visit: (Item) -> Boolean, depth: Int): Boolean {
+    private fun walkNode(at: Long, generation: Long, expectedLevel: Int, from: BtrfsKey, visit: (Item) -> Boolean,
+                         depth: Int, seen: MutableSet<Long>): Boolean {
         if (depth > MAX_LEVEL) throw damaged("a tree is deeper than $MAX_LEVEL levels")
-        val n = node(at)
+        firstVisit(at, seen)
+        val n = node(at, generation, expectedLevel)
         val count = BtrfsBytes.u32(n, 0x60).toInt()
-        val level = BtrfsBytes.u8(n, 0x64)
+        val level = BtrfsBytes.u8(n, LEVEL)
         if (level == 0) {
             if (count < 0 || HEADER_SIZE + count.toLong() * LEAF_ITEM_SIZE > n.size) throw damaged("a leaf at $at claims $count items")
             var i = firstAtLeast(count, from) { BtrfsKey.read(n, HEADER_SIZE + it * LEAF_ITEM_SIZE) }
@@ -157,8 +198,8 @@ internal class BtrfsVolume private constructor(
         var i = if (firstAfter < count && BtrfsKey.read(n, HEADER_SIZE + firstAfter * KEY_PTR_SIZE) == from) firstAfter
             else (firstAfter - 1).coerceAtLeast(0)
         while (i < count) {
-            val child = BtrfsBytes.u64(n, HEADER_SIZE + i * KEY_PTR_SIZE + BtrfsKey.SIZE)
-            if (!walkNode(child, from, visit, depth + 1)) return false
+            val p = HEADER_SIZE + i * KEY_PTR_SIZE + BtrfsKey.SIZE
+            if (!walkNode(BtrfsBytes.u64(n, p), BtrfsBytes.u64(n, p + 8), level - 1, from, visit, depth + 1, seen)) return false
             i++
         }
         return true
@@ -176,14 +217,14 @@ internal class BtrfsVolume private constructor(
     }
 
     /** The item with exactly [key] in the tree at [root], or null. */
-    fun find(root: Long, key: BtrfsKey): Item? {
+    fun find(root: Tree, key: BtrfsKey): Item? {
         var found: Item? = null
         walk(root, key) { if (it.key == key) found = it; false }
         return found
     }
 
     /** The first item in the tree at [root] with [objectId] and [type], whatever its offset. */
-    fun first(root: Long, objectId: Long, type: Int): Item? {
+    fun first(root: Tree, objectId: Long, type: Int): Item? {
         var found: Item? = null
         walk(root, BtrfsKey(objectId, type, 0)) {
             if (it.key.objectId == objectId && it.key.type == type) found = it
@@ -193,13 +234,16 @@ internal class BtrfsVolume private constructor(
     }
 
     /** The last item at or before [key] in the tree at [root], or null; one descent of the tree. */
-    fun floor(root: Long, key: BtrfsKey): Item? = floorNode(root, key, 0)
+    fun floor(root: Tree, key: BtrfsKey): Item? = floorNode(root.bytenr, root.generation, root.level, key, 0, HashSet())
 
-    private fun floorNode(at: Long, key: BtrfsKey, depth: Int): Item? {
+    private fun floorNode(at: Long, generation: Long, expectedLevel: Int, key: BtrfsKey, depth: Int,
+                          seen: MutableSet<Long>): Item? {
         if (depth > MAX_LEVEL) throw damaged("a tree is deeper than $MAX_LEVEL levels")
-        val n = node(at)
+        firstVisit(at, seen)
+        val n = node(at, generation, expectedLevel)
         val count = BtrfsBytes.u32(n, 0x60).toInt()
-        val leaf = BtrfsBytes.u8(n, 0x64) == 0
+        val level = BtrfsBytes.u8(n, LEVEL)
+        val leaf = level == 0
         val stride = if (leaf) LEAF_ITEM_SIZE else KEY_PTR_SIZE
         if (count < 0 || HEADER_SIZE + count.toLong() * stride > n.size) throw damaged("a tree node at $at claims $count entries")
         val i = firstAtLeast(count, key) { BtrfsKey.read(n, HEADER_SIZE + it * stride) }
@@ -209,7 +253,8 @@ internal class BtrfsVolume private constructor(
         // A child's first key is its pointer's key, so the answer is in child [last]; the
         // children before it are a guard against a pointer key above its child's first item.
         for (j in last downTo 0) {
-            floorNode(BtrfsBytes.u64(n, HEADER_SIZE + j * KEY_PTR_SIZE + BtrfsKey.SIZE), key, depth + 1)?.let { return it }
+            val p = HEADER_SIZE + j * KEY_PTR_SIZE + BtrfsKey.SIZE
+            floorNode(BtrfsBytes.u64(n, p), BtrfsBytes.u64(n, p + 8), level - 1, key, depth + 1, seen)?.let { return it }
         }
         return null
     }
@@ -233,7 +278,7 @@ internal class BtrfsVolume private constructor(
             i += BtrfsKey.SIZE
             i += addChunk(key.offset, array, i, array.size)
         }
-        walk(sb.chunkRoot, BtrfsKey(FIRST_CHUNK_TREE_OBJECTID, BtrfsKey.CHUNK_ITEM, 0)) {
+        walk(sb.chunkTree, BtrfsKey(FIRST_CHUNK_TREE_OBJECTID, BtrfsKey.CHUNK_ITEM, 0)) {
             if (it.key.type == BtrfsKey.CHUNK_ITEM) addChunk(it.key.offset, it.leaf, it.offset, it.offset + it.size)
             true
         }
@@ -244,6 +289,9 @@ internal class BtrfsVolume private constructor(
         val generation: Long,
         val root: Long,
         val chunkRoot: Long,
+        val chunkRootGeneration: Long,
+        val rootLevel: Int,
+        val chunkRootLevel: Int,
         val logRoot: Long,
         val totalBytes: Long,
         val bytesUsed: Long,
@@ -258,7 +306,13 @@ internal class BtrfsVolume private constructor(
         /** What every tree node's header names: the fsid, or the metadata UUID when set apart from it. */
         val metadataUuid: ByteArray,
         val sysChunkArray: ByteArray,
-    )
+    ) {
+        /** The root tree, which holds every other tree's root item. */
+        val rootTree get() = Tree(root, generation, rootLevel)
+
+        /** The chunk tree, which maps logical addresses to the device. */
+        val chunkTree get() = Tree(chunkRoot, chunkRootGeneration, chunkRootLevel)
+    }
 
     companion object {
         /** Where the primary superblock is, and its two copies on a large enough device. */
@@ -272,6 +326,8 @@ internal class BtrfsVolume private constructor(
         private const val FIRST_CHUNK_TREE_OBJECTID = 256L
 
         private const val HEADER_SIZE = 0x65
+        private const val GENERATION = 0x50   // in a node's header
+        private const val LEVEL = 0x64
         private const val LEAF_ITEM_SIZE = 25
         private const val KEY_PTR_SIZE = 33
         private const val CHUNK_ITEM_SIZE = 48
@@ -322,7 +378,11 @@ internal class BtrfsVolume private constructor(
         private fun superblockAt(device: RawBlockDevice, offset: Long): Superblock? {
             if (offset + SUPERBLOCK_SIZE > device.blockCount * device.blockSize) return null
             val b = ByteArray(SUPERBLOCK_SIZE)
-            readDevice(device, offset, b, 0, SUPERBLOCK_SIZE)
+            try {
+                readDevice(device, offset, b, 0, SUPERBLOCK_SIZE)
+            } catch (e: IOException) {
+                throw BtrfsReadError(e)   // open() tries the other copies
+            }
             for (i in MAGIC.indices) if (b[MAGIC_OFFSET + i] != MAGIC[i]) return null
             if (BtrfsBytes.u64(b, 0x30) != offset) return null
             val csumType = BtrfsBytes.u16(b, 0xC4)
@@ -351,6 +411,9 @@ internal class BtrfsVolume private constructor(
                 generation = BtrfsBytes.u64(b, 0x48),
                 root = BtrfsBytes.u64(b, 0x50),
                 chunkRoot = BtrfsBytes.u64(b, 0x58),
+                chunkRootGeneration = BtrfsBytes.u64(b, 0xA4),
+                rootLevel = BtrfsBytes.u8(b, 0xC6),
+                chunkRootLevel = BtrfsBytes.u8(b, 0xC7),
                 logRoot = BtrfsBytes.u64(b, 0x60),
                 totalBytes = BtrfsBytes.u64(b, 0x70),
                 bytesUsed = BtrfsBytes.u64(b, 0x78),
@@ -375,9 +438,19 @@ internal class BtrfsVolume private constructor(
          *   devices, or it uses a feature this reader does not have
          */
         fun open(device: RawBlockDevice): BtrfsVolume {
-            val sb = superblockAt(device, SUPERBLOCK_OFFSETS[0])
-                ?: SUPERBLOCK_OFFSETS.drop(1).mapNotNull { superblockAt(device, it) }.maxByOrNull { it.generation }
-                ?: throw IOException("not a Btrfs volume: no superblock with a valid checksum")
+            // A copy that cannot be read is passed over like one that fails its checksum, so a
+            // bad sector under the primary still opens from a backup; with none, its error is
+            // the cause. A valid copy naming a feature this reader lacks still fails at once.
+            var readError: IOException? = null
+            fun at(offset: Long): Superblock? = try {
+                superblockAt(device, offset)
+            } catch (e: BtrfsReadError) {
+                readError = readError ?: e.io
+                null
+            }
+            val sb = at(SUPERBLOCK_OFFSETS[0])
+                ?: SUPERBLOCK_OFFSETS.drop(1).mapNotNull { at(it) }.maxByOrNull { it.generation }
+                ?: throw IOException("not a Btrfs volume: no superblock with a valid checksum", readError)
             if (sb.numDevices != 1L)
                 throw IOException("This Btrfs filesystem spans ${sb.numDevices} drives; OTG Master opens single-drive Btrfs only")
             return BtrfsVolume(device, sb).also { it.loadChunkTree() }
@@ -401,5 +474,8 @@ internal class BtrfsVolume private constructor(
         }
 
         private const val MAX_DEVICE_READ = 1 shl 20
+
+        /** A superblock copy the device could not read, apart from one this reader refuses. */
+        private class BtrfsReadError(val io: IOException) : Exception(io)
     }
 }
